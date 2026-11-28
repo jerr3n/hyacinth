@@ -4,9 +4,30 @@ type Kind int
 type Flags int
 type Token struct {
 	Kind  Kind
+	Flags Flags
 	Start int
 	End   int
+	Sym   int
 }
+
+type Result struct {
+	Src    []byte
+	Tokens []Token
+}
+
+type lexer struct {
+	src        []byte
+	pos        int
+	tokens     []Token
+	sawNewline bool
+	sawSpace   bool
+}
+
+const (
+	NewlineBefore Flags = 1 << iota
+	SpaceBefore
+	HasEscapes
+)
 
 const (
 	// Invalid tokens
@@ -132,3 +153,84 @@ const (
 	PipeEqual
 	CaretEqual
 )
+
+var keywords = map[string]Kind{
+	"pkg":       Pkg,
+	"import":    Import,
+	"const":     Const,
+	"let":       Let,
+	"var":       Var,
+	"fn":        Fn,
+	"pub":       Pub,
+	"struct":    Struct,
+	"enum":      Enum,
+	"interface": Interface,
+	"type":      Type,
+	"extend":    Extend,
+	"use":       Use,
+	"extern":    Extern,
+	"if":        If,
+	"else":      Else,
+	"match":     Match,
+	"for":       For,
+	"in":        In,
+	"while":     While,
+	"loop":      Loop,
+	"return":    Return,
+	"break":     Break,
+	"continue":  Continue,
+	"defer":     Defer,
+	"throw":     Throw,
+	"try":       Try,
+	"catch":     Catch,
+	"inout":     InOut,
+	"take":      Take,
+	"shared":    Shared,
+	"dyn":       Dyn,
+	"spawn":     Spawn,
+	"scope":     Scope,
+	"select":    Select,
+	"lock":      Lock,
+	"as":        As,
+	"with":      With,
+	"comptime":  Comptime,
+	"region":    Region,
+	"unsafe":    Unsafe,
+	"true":      True,
+	"false":     False,
+	"null":      Null,
+}
+
+func isLetter(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+func isDigit(c byte) bool {
+	return c >= '0' && c <= '9'
+}
+
+func (l *lexer) peek(n int) byte {
+	if l.pos < len(l.src) {
+		return l.src[l.pos+n]
+	}
+	return 0
+}
+
+func (l *lexer) emit(kind Kind, pos int) {
+	var f Flags
+	if l.sawNewline {
+		f |= NewlineBefore
+	}
+	if l.sawSpace {
+		f |= SpaceBefore
+	}
+	t := Token{
+		Kind:  kind,
+		Flags: f,
+		Start: pos,
+		End:   l.pos,
+	}
+	l.tokens = append(l.tokens, t)
+	l.sawSpace = false
+	l.sawNewline = false
+}
