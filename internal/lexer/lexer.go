@@ -210,7 +210,7 @@ func isDigit(c byte) bool {
 }
 
 func (l *lexer) peek(n int) byte {
-	if l.pos < len(l.src) {
+	if l.pos+n < len(l.src) {
 		return l.src[l.pos+n]
 	}
 	return 0
@@ -233,4 +233,42 @@ func (l *lexer) emit(kind Kind, pos int) {
 	l.tokens = append(l.tokens, t)
 	l.sawSpace = false
 	l.sawNewline = false
+}
+
+func (l *lexer) skip() {
+	for {
+		switch l.peek(0) {
+		case ' ', '\t', '\r':
+			l.sawSpace = true
+			l.pos++
+		case '\n':
+			l.sawSpace = true
+			l.sawNewline = true
+			l.pos++
+		case '/':
+			if l.peek(1) == '/' {
+				for l.pos < len(l.src) && l.peek(0) != '\n' { // while comment has not linebroke AND not at end of file
+					l.pos++
+				}
+				l.sawSpace = true
+			} else if l.peek(1) == '*' {
+				l.pos += 2
+
+				for l.pos < len(l.src) && !(l.peek(0) == '*' && l.peek(1) == '/') { // while not linebroke AND not at end of comment
+					if l.peek(0) == '\n' {
+						l.sawNewline = true
+					}
+					l.pos++
+				}
+				if l.pos < len(l.src) {
+					l.pos += 2
+				}
+				l.sawSpace = true
+			} else {
+				return
+			}
+		default:
+			return
+		}
+	}
 }
