@@ -10,92 +10,387 @@ import (
     "std/sync"
     "std/cpu"
     "std/net/http"
+    @link("z") zlib "zlib.h"     // a C header, imported directly (see section 12)
 )
 
-/*
-=====================================================================
- CHEAT SHEET (the whole language on one screen)
-=====================================================================
-
- bindings     let x = 1         immutable
-              var x = 1         mutable
-              const X = 1       evaluated at compile time, always
-
- types        name Type         (type after name, like Go)
-              []T  slice/list   [N]T fixed array (stack)   Map[K, V]
-              ?T   T or none    ^T   T or an error   E^T  T or an E
-              &'a T             a stored reference (level 2, rarely needed)
-              Iter[T]           a lazy sequence; write one with `yield`
-              naming: lowercase = primitives (int, str, u8 ..) and functions; PascalCase = every other type
-
- named types  type A B          new distinct type, same layout as B. A(b) / B(a) convert for free
-              type A = B        alias: just another name
-              opaque type A B   outside its package, only A's own methods exist
-              type A u8 in 0..24   range-checked integer (the compiler uses the range)
-              methods go in a { } body after the type, same as structs
-
- ranges       0..10 excludes 10     0..=10 includes 10
-
- params       fn f(x T)         read-only borrow (default; compiler picks copy vs pointer)
-              fn f(mut x T)     exclusive mutable access; caller writes f(mut x)
-              fn f(take x T)    f owns x from now on
-
- derefs       *r                the value behind a reference or raw pointer
-              r.x   r.f()       `.` derefs automatically, so `*` is rarely written
-              *p = v            write through a raw pointer (level 3, `unsafe` only)
-              mut params are aliases, not pointers: x += 1, never *x += 1
-              &x                makes a reference. that's its only meaning (mutable access is `mut`)
-
- values       assignment is a logical COPY. heap data is copy-on-write,
-              and a value's last use is a MOVE, so copies are rare in practice.
-              channel sends and `spawn` captures always MOVE.
-              values are dropped right after their LAST USE (not at end of block),
-              so files close and channels hang up as early as possible.
-              fn drop(mut self) { }     custom cleanup, run automatically
-              keep x                    hold x alive until the end of the block
-
- errors       throw .x          raise
-              try expr          propagate. ONE `try` covers every failing call in the expression
-              expr catch e { }  handle      expr catch { }  handle, ignoring the error
-              expr ?? default   works on both ?T and ^T
-              expr note "..."   attach a note to an error on its way up
-              x?.y              optional chaining
-
- closures     x => x * 2        (a, b) => a + b      () => f()      x => { ... }
-              `fn` is only for declarations. closures that don't escape are inlined.
-
- literals     Point{x: 1, y: 2}     .{x: 1, y: 2} when the type is known (like .png for enums)
-              omitted fields get their zero value or default: Stats{}  Words{text: &t}
-              "hi {name}"   interpolated ({{ for a literal brace)
-              `raw {text}`  raw: no interpolation, no escapes, may span lines
-              b"..." bytes      1500ms 5s 2h durations
-              a struct literal in an if/for/while/match header needs parens: if p == (.{x: 1}) {
-
- context      every task carries one (deadline, cancellation, typed values),
-              inherited by everything it spawns. read it with the built-in `ctx`.
-              scope(timeout: 5s) { }    with KEY = v { }    ctx.check()    <-ctx.done()
-
- loops        for x in xs       for i, x in xs       for mut x in xs
-              while cond        loop
-
- matching     match x { .a{id, ..} => ..   n if n > 3 => ..   0..=9 => ..   [a, b, ..] => ..   _ => .. }
-              exhaustive. patterns also work in `if let` and `let ... else`.
-
- operators    ^  is XOR, ~ is bitwise NOT, !  is logical NOT.
-              (`^` only means "error" in TYPE position, so no ambiguity)
-              integer overflow panics (debug AND release) unless proven impossible.
-              +% -% *%  wrap on purpose      +| -| *|  saturate
-              every operator has an op= form, including these: h *%= PRIME   px +|= 10
-              x++  x--          statements, not expressions (no ++x, no a[i++]). overflow panics like += 1
-
- levels       0 simple   - everything above. no lifetimes, no GC.
-              1 shared   - `shared T`, `region` blocks, sync.Mutex / sync.Atomic
-              2 views    - structs holding references: struct Foo['a] { x &'a str }
-              3 metal    - `unsafe`, raw pointers, SIMD, @no_alloc
-              lock a package to a level with  @level(.simple) pkg main
-              (attributes on the `pkg` line apply to the whole package; there's only one attribute syntax)
-=====================================================================
-*/
+// =====================================================================
+// CHEAT SHEET (the whole language)
+// =====================================================================
+// part 1 lists every construct and what it means. part 2 is the rules that make them work.
+// part 1 squeezes some things onto one line; real code puts each field and statement on its own line.
+//
+// ---------------------------------------------------------------------
+// PART 1: SYNTAX, AND WHAT IT MEANS
+// ---------------------------------------------------------------------
+//
+// files        pkg main                        this file belongs to package `main`. one folder = one package
+//              import ( "std/io" )             use another package. all imports go in one block, even a single one
+//              png "std/img/png"               (in the import block) import a package under the name `png`
+//              @link("z") zlib "zlib.h"        (in the import block) import a C header as `zlib`, and link libz
+//              // a comment                    ignored to the end of the line
+//              /* a comment */                 ignored up to the matching */. these nest
+//              (a new line)                    ends a statement. there's no `;`
+//
+// bindings     let x = 1                       a name that can't change
+//              var x = 1                       a name that can change
+//              const X = 1                     a value worked out at compile time
+//              let t Ms = 1500                 give a value a type (only for one that can't name its own, like 1500)
+//              let (a, b) = pair               unpack a tuple into two names
+//              (a, b) = (b, a + b)             assign several at once (the right side is worked out first)
+//              _                               a name for something you don't need: for _ in 0..8
+//
+// types        int                             an integer (the default one)
+//              u8 u16 u32 u64                  unsigned integers of 8, 16, 32, 64 bits
+//              f32 f64                         floating-point numbers
+//              bool                            true or false
+//              byte                            one byte. []byte is raw binary data
+//              str                             text
+//              void                            no value. a function that returns nothing returns void
+//              []T                             a list of T's that can grow
+//              [N]T                            exactly N T's, stored inline (on the stack)
+//              Map[K, V]                       a map from keys K to values V
+//              (A, B)                          a tuple: an A and a B together
+//              ?T                              a T, or none
+//              ^T                              a T, or an error (which errors is worked out for you)
+//              E^T                             a T, or an error of type E
+//              Iter[T]                         a lazy sequence of T's, made by a function that uses `yield`
+//              fn(A, B) R                      a function or closure that takes an A and a B and returns an R
+//              Sender[T]   Receiver[T]         the sending and receiving ends of a channel of T's
+//              shared T                        a T that several places hold at once, read-only
+//              shared mut T                    a T that several places hold and can change
+//              weak T                          a link to a shared mut T that doesn't keep it alive
+//              view T                          (return types only) a T borrowed from self: use it, don't store it
+//              &'a T                           a reference stored in a struct (level 2)
+//              *T                              a raw pointer (level 3)
+//              f32x8                           8 f32's handled at once by one instruction (SIMD, level 3)
+//
+// declarations struct P { x f64 }              a type made of named fields
+//              y f64 = 0                       (in a struct) a field with a default
+//              use size Size                   (in a struct) a Size field whose fields and methods act like the struct's own
+//              struct W['src] { t &'src str }  a struct that holds a reference (level 2)
+//              enum Format { png  jpeg }       a type whose value is exactly one of a fixed set of choices
+//              enum Job { resize{w int}  shutdown }  a choice can carry data
+//              error E { empty "File was empty." }  an enum you can throw. each choice has a message for people
+//              tooLarge(n int) "too big: {n}"  (in an error) a choice with data, which its message can use
+//              interface Enc { fn f(self) }    a set of methods. any type that has them fits
+//              type A B                        a new type with B's layout and methods, that doesn't mix with B
+//              opaque type A B                 the same, but other packages only see A's own methods
+//              type A u8 in 0..24              an integer that can only hold 0 to 23
+//              type A B { fn .. }              any of these can have methods, in a { } body
+//              extend []byte { fn .. }         add methods to a type from another package
+//              pub                             (before a declaration, field or method) visible to other packages
+//              pub(mod)                        visible to this project's packages, but not to outside users
+//
+// functions    fn f(x T) R { .. }              a function that takes x and returns an R
+//              fn f(x T) R => expr             a function whose whole body is one returned expression
+//              fn f(x T)                       f borrows x and can only read it
+//              fn f(mut x T)                   f can change x. the caller writes f(mut x)
+//              fn f(take x T)                  f keeps x. the caller gives it away
+//              fn f(x T, n int = 3)            n has a default, so callers pass it by name: f(x, n: 4)
+//              fn f[T](x T)                    a generic function: works for any type T
+//              fn f[T: Ord](x T)               works for any T that has Ord's methods
+//              fn m(self)                      (in a type's body) a method, called as p.m()
+//              fn m(mut self)                  a method that changes the value it's called on
+//              fn +(self, o T) T               defines what a + b means for this type
+//              fn drop(mut self) { }           cleanup, run automatically after the value's last use
+//              fn m(self) view T               returns part of self, for the caller to use but not keep
+//              x => x * 2                      a closure (an unnamed function): takes x, returns x * 2
+//              (a, b) => a + b                 a closure with two parameters
+//              () => f()                       a closure with none
+//              x => { .. }                     a closure with a block for a body
+//
+// literals     1   0xFF   0b101   0o17         integers: decimal, hex, binary, octal
+//              1.5   1e9                       floating-point numbers
+//              true   false                    the two bools
+//              none                            the empty ?T
+//              int.max                         the largest int
+//              1500ms   5s   2h                durations
+//              0..10                           0 up to 9 (the end is left out)
+//              0..=10                          0 up to 10 (the end is included)
+//              "hi {name}"                     text, with the value of `name` put in
+//              "{x:.2}"                        put x in, formatted (here: 2 decimal places)
+//              "{x:?}"                         put x in, in debug form: Point{x: 1.0, y: 2.0}
+//              {{                              (in text) a literal {
+//              `raw`                           text exactly as written: no {..}, no escapes, may span lines
+//              b"bytes"                        a []byte
+//              b' '                            one byte
+//              Point{x: 1}                     a Point. fields left out get their default, or zero
+//              .{x: 1}                         the same, when the type is already known (a param, field, return or send)
+//              Thumb{id, bytes}                short for Thumb{id: id, bytes: bytes}
+//              Stats{}   [24]int{}             every field at its default / every item zero
+//              .png                            an enum choice, when the enum's type is known
+//              .resize{id, w: 1}               an enum choice with data
+//              [1, 2]   []                     a list, and an empty one
+//              Map[str, int]{"a": 1}           a map
+//              (1, "a")                        a tuple
+//
+// expressions  if c { a } else { b }           a if c is true, else b. it gives a value, so there's no ternary
+//              match x { pat => v  .. }        compare x against each pattern in turn; the first one that fits wins
+//              pat if cond => v                (in a match) the pattern only fits if cond is also true
+//              if let pat = x { }              run the block only if x fits pat
+//              xs[i]                           item i of a list (counting from 0)
+//              xs[1..]   xs[a..b]              part of a list (a slice)
+//              m["k"]                          the value for key "k" in a map
+//              t.1                             the second item of a tuple
+//              p.x   p.f()                     a field, and a method call
+//              x?.y                            x.y if x has a value, else none
+//              T(x)                            convert x to T: u32(i), str(userId). for a ranged type this gives ^T
+//              &x                              a reference to x (level 2)
+//              *r                              the value a reference or pointer points to
+//              x.copy()                        a copy of x, on purpose
+//              shared x   shared mut x         wrap x so several places can hold it
+//              weak(x)                         a weak link to a shared mut
+//              a.same(b)                       true if two shared handles point to the same thing
+//
+// patterns     _                               anything
+//              n                               anything, and call it n
+//              0..=9                           any number in the range
+//              1 | 2                           either pattern
+//              .png                            that enum choice
+//              .resize{id, ..}                 that choice: take out id, ignore the rest
+//              .resize{w: 0..=64, ..}          that choice, if w is 0 to 64
+//              {w, h}                          a struct: take out w and h
+//              [a, b]   [first, .., last]      a list of exactly two / of at least two
+//              []                              an empty list
+//              some(x)                         a ?T that has a value: call the value x
+//              none                            a ?T that's empty
+//              ok(x)                           a ^T that succeeded: call the value x
+//              err(e)   err(.tooLarge(n))      a ^T that failed: take the error / match one specific error
+//
+// errors       throw .x                        fail with error x
+//              try f()                         if f fails, return its error from this function
+//              f() catch e { .. }              if f fails, run the block, with the error as e
+//              f() ?? v                        if f fails or gives none, use v instead
+//              f() note "msg"                  if f fails, add "msg" to its error as it passes through
+//
+// statements   for x in xs                     run once per item
+//              for i, x in xs                  the same, with i counting from 0
+//              for mut x in xs                 change each item in place
+//              while c { }                     repeat while c is true
+//              while true { }                  repeat until a break or return
+//              break   continue                leave the loop / skip to its next pass
+//              return   return x               leave the function (giving back x)
+//              yield x                         hand x to whoever is looping over this Iter, then carry on from here
+//              defer stmt                      run stmt when the block ends
+//              keep x                          don't drop x until the block ends
+//              assert c                        crash if c is false (also how tests check things)
+//              x = v                           set x to v
+//              x += 1                          x = x + 1. every operator has an op= form like this
+//              lock x as mut v { }             change a shared mut x through v, in steps nobody sees halfway
+//
+// operators    + - * / %                       math. % is the remainder
+//              +% -% *%                        math that wraps around on overflow
+//              +| -| *|                        math that stops at the min or max on overflow
+//              == != < > <= >=                 compare
+//              && || !                         and, or, not
+//              & | ^ ~ << >>                   bitwise and, or, xor, not, shift left, shift right
+//              ??                              the fallback (see errors)
+//              ?.                              optional chaining (see expressions)
+//              .. ..=                          ranges (see literals)
+//              <-                              tx <- v sends v on a channel. <-rx receives from one
+//
+// tasks        scope { }                       a block that waits for every task started in it
+//              scope(timeout: 5s) { }          the same, but cancels whatever is still running after 5s
+//              scope(detach: true) { }         the same, but not cancelled when the work around it is
+//              try scope { }                   if any task fails, return that error
+//              spawn f()   spawn { .. }        start f, or a block, running alongside the rest of the code
+//              let h = spawn f()   h.wait()    start f, and later wait for its result
+//              xs.parMap(f)                    run f on every item, spread across all cores
+//              let (tx, rx) = chan[T](cap: 64)  make a channel: tx sends, rx receives, up to 64 items can wait in it
+//              for v in rx                     receive until every sender is gone
+//              select { v = <-rx => .. }       wait for whichever of several channel operations happens first
+//              ctx                             the current task's context: its deadline, cancellation and values
+//              ctx.check()                     fail with .cancelled if this task was cancelled or ran out of time
+//              ctx.done()                      a channel that fires when this task is cancelled
+//              ctx.deadline()                  when this task must finish by, if anything set one
+//              ctx.get(KEY)                    a value set by `with`
+//              with KEY = v { }                set KEY to v for everything inside, tasks included
+//
+// comptime     comptime { .. }                 run this at compile time and bake the result into the program
+//              comptime if c { }               keep only the branch that's true, decided at compile time
+//              comptime for f in T.fields { }  repeat the block once per field of T, at compile time
+//              T.name   T.fields               a type's name and its list of fields
+//              x.[f.name]                      the field of x whose name is f.name
+//
+// tests        test "name" { }                 a test. `hyacinth test` runs them
+//              bench "name" (b) { }            a benchmark. `hyacinth bench` runs them
+//              b.loop(() => f())               (in a bench) time f over many runs
+//              b.bytes(n)                      (in a bench) also report speed, counting n bytes per run
+//
+// levels 1-3   region { }                      everything allocated inside is freed all at once when it ends
+//              sync.Atomic[T]                  a number that several tasks can change without a lock
+//              unsafe { }                      code the compiler can't check: you promise it's correct
+//              buf.ptr                         the raw pointer to a list's memory
+//              *p = v                          write through a raw pointer
+//              f32x8.load(xs)                  load 8 f32's into one SIMD value
+//
+// attributes   @level(.simple)                 (on the pkg line) only allow features up to that level in this package
+//              @noRuntime                      (on the pkg line) no task scheduler: spawn uses OS threads
+//              @allocator(.system)             (on the pkg line) use a different memory allocator
+//              @inline                         always inline this function
+//              @noAlloc                        a compile error if this function, or anything it calls, allocates
+//              @layout(.soa)                   store a list of these structs as one list per field
+//              @export("C")                    make this function callable from C
+//              @link("z")                      (on an import) link this C library
+//
+// tooling      hyacinth run                    build and run
+//              hyacinth build                  build. --explain-costs lists hidden costs, --profile adds PGO
+//              hyacinth test   hyacinth bench  run the tests / the benchmarks
+//              hyacinth fmt                    format the code (there's one style, with no options)
+//              hyacinth doc                    make documentation
+//
+// ---------------------------------------------------------------------
+// PART 2: RULES
+// ---------------------------------------------------------------------
+//
+// bindings     let is immutable, var is mutable, const is evaluated at compile time, always.
+//              every binding has an `=`. a zero value is written out: var counts = [24]int{}
+//              an annotation is only for a value that can't name its own type (1500, "hi", [], none)
+//              or to widen to an interface. everything else names it: let p = Point{x: 1},
+//              never let p Point = .{x: 1}
+//
+// types        name Type: the type goes after the name, like Go
+//              [N]T is a fixed array on the stack. []T is a growable list
+//              ?T is T or none. ^T is T or an error (the error set is inferred). E^T is T or an E.
+//              `none` lives in a value T can never hold when there is one, so ?T costs no
+//              extra bytes: ?shared T is one pointer, ?Hour is 1 byte (see named types)
+//              &'a T is a stored reference (level 2, rarely needed). *T is a raw pointer (level 3)
+//              Iter[T] is a lazy sequence. `yield` is the only way to write one, and `return` ends it
+//              interfaces are structural, like Go: anything with the methods satisfies them.
+//              as a bound, fn f[T: Enc](x T), they're static (specialized per type).
+//              as a plain type, x Enc, they're dynamic (one vtable call per use)
+//
+// naming       one rule, no exceptions. names never change meaning; `pub` does that.
+//              types: PascalCase (Point, Map) except the primitives (int, str, u8 ..)
+//              constants: SCREAMING_CASE (MAX_UPLOAD)
+//              everything else: camelCase (readFile, area, jobTx, tooLarge, @noAlloc)
+//
+// visibility   private to the package by default
+//              pub               visible to anyone who imports the package (fields and methods too)
+//              pub(mod)          visible to every package in this project only
+//
+// named types  type A B          new distinct type, same layout as B. A(b) / B(a) convert for free.
+//                                that's for values: a literal just takes the type (Ms(1500) is an error)
+//              opaque type A B   outside its package, only A's own methods exist, and A(..) is private
+//              type A u8 in 0..24   range-checked integer. the compiler uses the range to drop checks,
+//                                   and the unused values to store `none` and enum tags for free.
+//                                   A(x) on a runtime value checks it once and gives ^A
+//              a type's own methods go in its { } body, so there's one place to look.
+//              `extend T { }` adds methods, but only to types from OTHER packages (built-ins too)
+//
+// declarations an `error` is an enum that can be thrown. each variant has a message, which can
+//              interpolate the variant's data
+//              `use f T` in a struct lifts T's fields and methods onto it
+//              omitted fields get their default, or else their zero value
+//
+// params       fn f(x T)         read-only borrow (default; compiler picks copy vs pointer)
+//              fn f(mut x T)     exclusive mutable access; caller writes f(mut x)
+//                                (a `mut self` method doesn't need `mut` at the call site)
+//              fn f(take x T)    f owns x from now on
+//              a param with a default is only ever passed by name, f(x, n: 4), and one without
+//              only by position
+//
+// derefs       `.` derefs automatically, so `*` is rarely written ((*r).x is an error)
+//              *p = v            write through a raw pointer (level 3, `unsafe` only)
+//              mut params are aliases, not pointers: x += 1, never *x += 1
+//              &x                makes a reference. that's its only meaning (mutable access is `mut`)
+//
+// values       every value has one owner. there's no copy-on-write and no hidden refcount.
+//              passing a value to a param borrows it: no copy.
+//              giving a value away (let b = a, a `take` param, a field) on its LAST USE is a MOVE.
+//              giving it away and then using it again makes a real COPY: the same work as Rust's
+//              .clone(), just not typed out. `hyacinth build --explain-costs` lists every one.
+//              x.copy() makes one on purpose (e.g. to get a value out of a `region`)
+//              a type with `drop` can't be copied, so using one after giving it away is an error.
+//              neither can anything that holds one (a struct field, a list, an enum variant):
+//              copying it would copy the thing inside.
+//              channel sends and `spawn` captures always MOVE.
+//              values are dropped right after their LAST USE (not at end of block),
+//              so files close and channels hang up as early as possible.
+//              `drop` runs automatically and can't fail. `keep x` holds x alive to the end of
+//              the block. `defer` runs a statement at the end of the block, for things that
+//              aren't values
+//
+// sharing      for when several places must see and change ONE thing (trees, graphs, caches, callbacks)
+//              shared x          reference-counted, read-only. STORING a handle bumps the refcount;
+//                                passing one to a param doesn't
+//              shared mut x      reference-counted, mutable. use it like the value: n += 1, node.name = "x"
+//                                each access is exclusive while it lasts. reads borrow for their statement
+//                                (or a whole loop), they don't copy
+//              lock x as mut v { }   several steps as one access, so nobody sees the halfway state
+//              weak T            a link to a `shared mut T` that doesn't keep it alive (parents, owners).
+//                                made with weak(x), read like ?T: node.parent?.name
+//              across tasks the compiler adds the mutex and atomic refcount. you write the same code.
+//                                back-to-back accesses with nothing blocking in between take the lock ONCE.
+//                                that's for speed only: steps that must happen together go in a `lock`
+//              let/var is about the HANDLE. a.same(b) asks "same object?"; == compares values
+//
+// errors       try               propagate. ONE `try` covers every failing call in the expression
+//                                (so a `try` inside another `try` is an error)
+//              catch e { }       handle it, when you need the error. there's no bare `catch { }`,
+//                                and an unused `e` is an error: that's what `??` is for
+//              ??                handle it, when you don't. works on both ?T and ^T.
+//                                return, throw, break and continue are expressions, so the fallback
+//                                can be a value, a block, or a way out: x ?? 0   x ?? {}   x ?? return
+//              note "..."        attach a note to an error on its way up
+//              errors leave a function only through `throw` and `try`. `return` takes the plain T,
+//              so it's `return try f()`, never `return f()`
+//
+// bodies       fn f() int => 1      a body that's one returned expression is always written with `=>`
+//              fn f() int { ... }   anything else is a block. `{ return x }` on its own is an error.
+//                                   closures follow the same rule
+//
+// closures     `fn` is only for declarations and function types (fn(int) str).
+//              closures that don't escape are inlined, and can change the locals they use.
+//              one that escapes keeps its own copies of what it captures: capture a `shared mut` to share state
+//
+// literals     .{x: 1} is a struct literal whose type is known (like .png for enums).
+//              known means a param, field, return or send, and there the short form is required:
+//              return .{x: 1}, never return Point{x: 1}
+//              Thumb{id, bytes}: `id` means `id: id` (writing `id: id` is an error)
+//              "..." interpolates {expr}, with an optional format after a colon ({x:.2}, {x:?} debug).
+//              `raw` strings have no interpolation and no escapes, and may span lines
+//              0..10 excludes 10, 0..=10 includes it
+//              a struct literal in an if/for/while/match header needs parens: if p == (.{x: 1}) {
+//
+// tasks        `spawn` starts a lightweight task (M:N, like goroutines), and only works inside a
+//              `scope { }`. a scope waits for all its tasks. if one fails, its siblings are
+//              cancelled and the error comes out of the scope: `try scope { }`.
+//              there's no async/await: blocking calls park the task, so any function runs anywhere.
+//              tasks may READ anything from outside their scope, but not change it. to share
+//              changes: channels, `shared mut`, or sync.Atomic. data races are compile errors.
+//              a channel closes when its last Sender is dropped, so `for v in rx` ends by itself.
+//              with @noRuntime, `spawn` maps to OS threads.
+//
+// context      every task carries one (deadline, cancellation, typed values),
+//              inherited by everything it spawns. read it with the built-in `ctx`.
+//              scope(detach: true) { }   runs work that must outlive a cancellation
+//              there is no Context type to pass around: `ctx` is the only way in
+//
+// matching     exhaustive: forget a case and it won't compile. arms run top to bottom.
+//              `if` adds a guard, `|` joins patterns, `..` ignores the rest.
+//              `if let` takes the same patterns: if let some(f) = sniff(data) { }
+//
+// comptime     a `comptime` block or branch runs at compile time; its result is baked into the binary.
+//              `comptime for` over T.fields unrolls, so reflection costs nothing at runtime
+//
+// operators    ^  is XOR, ~ is bitwise NOT, !  is logical NOT.
+//              (`^` only means "error" in TYPE position, so no ambiguity)
+//              integer overflow panics in debug builds and wraps in release, like Rust.
+//              +% -% *% always wrap and +| -| *| always saturate, in every build (say it when you mean it).
+//              a.checkedAdd(b) and friends give ?T in every build
+//              operators are methods: fn +(self, o T) T
+//              there's no ++ or --: x += 1
+//
+// tests        tests and benchmarks live next to the code. `hyacinth test` runs tests in parallel
+//
+// levels       0 simple   - everything above, sharing included. no lifetimes, no GC.
+//              1 tuned    - `region` blocks, sync.Atomic
+//              2 views    - structs holding references: struct Foo['a] { x &'a str }
+//              3 metal    - `unsafe`, raw pointers, SIMD, @noAlloc, calling C
+//              lock a package to a level with  @level(.simple) pkg main
+//              (attributes on the `pkg` line apply to the whole package; there's only one attribute syntax)
+// =====================================================================
 
 
 // =====================================================================
@@ -111,7 +406,7 @@ const DESKTOP = if os.target == .linux { "/home/jerren/Desktop" } else { "C:/Use
 
 // a `comptime` block runs at compile time; its return value is baked into the binary.
 const CRC_TABLE = comptime {
-    var t [256]u32                     // every type has a zero value; this is all zeros
+    var t = [256]u32{}                 // T{} is T's zero value: all zeros here
     for i in 0..256 {
         var c = u32(i)
         for _ in 0..8 {
@@ -122,7 +417,8 @@ const CRC_TABLE = comptime {
     return t
 }
 
-// `extend` adds methods to any type, including built-ins.
+// `extend` adds methods to a type from another package, built-ins included.
+// (your own types get their methods in their own body, so there's one place to look.)
 extend []byte {
     pub fn crc32(self) u32 {
         var c u32 = 0xFFFFFFFF
@@ -133,7 +429,7 @@ extend []byte {
     }
 }
 
-// tests live next to the code. `tern test` runs them (in parallel).
+// tests live next to the code. `hyacinth test` runs them (in parallel).
 test "crc32" {
     assert CRC_TABLE[1] == 0x77073096
     assert b"123456789".crc32() == 0xCBF43926
@@ -187,22 +483,22 @@ pub struct Image {
 }
 
 // interfaces are structural (like Go): anything with these methods satisfies them.
-// methods that satisfy an interface are visible wherever the interface is, so no `pub` needed.
+// the methods still need `pub` to be seen from other packages. `pub` has no exceptions.
 pub interface Encoder {
     fn encode(self, image Image) ^[]byte
     fn format(self) Format
 }
 
 struct PngEncoder {
-    fn encode(self, image Image) ^[]byte => img.png.encode(image.pixels, image.w, image.h)
-    fn format(self) Format => .png
+    pub fn encode(self, image Image) ^[]byte => img.png.encode(image.pixels, image.w, image.h)
+    pub fn format(self) Format => .png
 }
 
 struct JpegEncoder {
     quality int = 90           // default field values
 
-    fn encode(self, image Image) ^[]byte => img.jpeg.encode(image.pixels, image.w, image.h, self.quality)
-    fn format(self) Format => .jpeg
+    pub fn encode(self, image Image) ^[]byte => img.jpeg.encode(image.pixels, image.w, image.h, self.quality)
+    pub fn format(self) Format => .jpeg
 }
 
 // enums can carry data.
@@ -222,31 +518,30 @@ pub struct Thumb {
 // =====================================================================
 // 3. NAMED TYPES
 // =====================================================================
-/*
- type A B          a NEW type with B's layout. not interchangeable with B.
-                   converting either way is explicit and free: A(b), B(a).
-                   keeps B's methods and operators (u.len works on a UserId).
- type A = B        an alias. nothing changes, it's only a name.
- opaque type A B   outside this package, ONLY A's own methods exist, and A(..) is private.
-                   use it for types with rules: validated emails, sanitized paths, checked sizes.
- type A B in r     a ranged integer. literals are checked at compile time; runtime values
-                   are checked once at the boundary (A(x) gives ^A). after that, the
-                   compiler knows the bounds everywhere the value goes.
- untyped literals flow into named types, like Go: `let t Ms = 500`.
-*/
+// type A B          a NEW type with B's layout. not interchangeable with B.
+//                   converting either way is explicit and free: A(b), B(a).
+//                   keeps B's methods and operators (u.len works on a UserId).
+// opaque type A B   outside this package, ONLY A's own methods exist, and A(..) is private.
+//                   use it for types with rules: validated emails, sanitized paths, checked sizes.
+// type A B in r     a ranged integer. literals are checked at compile time; runtime values
+//                   are checked once at the boundary (A(x) gives ^A). after that, the
+//                   compiler knows the bounds everywhere the value goes.
+//                   the values outside the range are free space: ?Hour is still 1 byte
+//                   (`none` is stored as 24), and an enum whose variants hold Hours can keep
+//                   its tag there too. Rust only does this for a few built-in types; here every
+//                   ranged type gets it.
+// untyped literals flow into named types, like Go: `let t Ms = 500`. that's the only way
+// to type a literal. `Ms(500)` is an error: T(x) only converts a value that already has a type.
 
 type UserId  str
 type ImageId str
-
-type Bytes   = []byte
-type Pair[T] = (T, T)
 
 type Ms int {
     pub fn seconds(self) f64 => f64(self) / 1000
 }
 
 type Celsius f64 {
-    pub fn to_fahrenheit(self) f64 => f64(self) * 9 / 5 + 32
+    pub fn toFahrenheit(self) f64 => f64(self) * 9 / 5 + 32
 }
 
 pub error EmailError {
@@ -257,12 +552,12 @@ opaque type Email str {
     // the only way to get an Email from another package is through `parse`,
     // so every Email in the program has been validated. in memory it's still just a str.
     pub fn parse(s str) EmailError^Email {
-        let (user, domain) = s.split_once("@") ?? throw .invalid
+        let (user, domain) = s.splitOnce("@") ?? throw .invalid
         if user.len == 0 || !domain.contains(".") { throw .invalid }
         return Email(s)
     }
 
-    pub fn domain(self) str => str(self).split_once("@")?.1 ?? ""
+    pub fn domain(self) str => str(self).splitOnce("@")?.1 ?? ""
 }
 
 type Port u16 in 1..=65535
@@ -276,24 +571,25 @@ struct Upload {
 }
 
 // `u.hour` is an Hour, so it's always in 0..24 and indexing a [24]int never needs a check.
-fn uploads_by_hour(log []Upload) [24]int {
-    var counts [24]int
+// (and if `hour` were a ?Hour, for uploads with no time, Upload wouldn't grow by a byte.)
+fn uploadsByHour(log []Upload) [24]int {
+    var counts = [24]int{}
     for u in log {
-        counts[u.hour]++
+        counts[u.hour] += 1
     }
     return counts
 }
 
-fn delete_image(owner UserId, image ImageId) {
+fn deleteImage(owner UserId, image ImageId) {
     print("deleting {image} for {owner}")
 }
 
-fn named_types_demo() ^void {
-    let u = UserId("jerren")
-    let i = ImageId("a8f3c2")
-    // delete_image(i, u)          // ✗ compile error: expected UserId, got ImageId
-    delete_image(u, i)
-    delete_image("jerren", "a8f3c2")   // ✓ untyped literals are fine
+fn namedTypesDemo() ^void {
+    let u UserId = "jerren"
+    let i ImageId = "a8f3c2"
+    // deleteImage(i, u)          // ✗ compile error: expected UserId, got ImageId
+    deleteImage(u, i)
+    deleteImage("jerren", "a8f3c2")   // ✓ untyped literals are fine
 
     // let raw str = u             // ✗ no implicit conversion
     let raw = str(u)               // ✓ explicit and free
@@ -308,7 +604,7 @@ fn named_types_demo() ^void {
 
     let https Port = 443           // checked at compile time
     // let bad Port = 0            // ✗ compile error: 0 is outside Port's range 1..=65535
-    let port = try Port(os.env("PORT")?.parse_int() ?? 8080)   // runtime value: checked once, here
+    let port = try Port(os.env("PORT")?.parseInt() ?? 8080)   // runtime value: checked once, here
     print("listening on {port}, fallback {https}")
 }
 
@@ -321,56 +617,57 @@ fn named_types_demo() ^void {
 // and variants can hold data that the message interpolates.
 pub error UploadError {
     empty                "File was empty."
-    too_large(size int)  "File was too large ({size / MB} MB, max {MAX_UPLOAD / MB} MB)."
-    bad_format           "Unrecognized image format."
+    tooLarge(size int)  "File was too large ({size / MB} MB, max {MAX_UPLOAD / MB} MB)."
+    badFormat           "Unrecognized image format."
 }
 
 fn sniff(data []byte) ?Format {
-    if data.starts_with(b"\x89PNG") { return .png }      // b"..." is a []byte literal
-    if data.starts_with(b"\xFF\xD8") { return .jpeg }
+    if data.startsWith(b"\x89PNG") { return .png }      // b"..." is a []byte literal
+    if data.startsWith(b"\xFF\xD8") { return .jpeg }
     if data.len >= 12 && data[0..4] == b"RIFF" && data[8..12] == b"WEBP" { return .webp }
     return none
 }
 
 // return type `^Image`: the compiler infers the error set (UploadError | img.DecodeError).
-fn decode_upload(data []byte) ^Image {
+fn decodeUpload(data []byte) ^Image {
     if data.len == 0          { throw .empty }
-    if data.len > MAX_UPLOAD  { throw .too_large(data.len) }
+    if data.len > MAX_UPLOAD  { throw .tooLarge(data.len) }
 
-    let format = sniff(data) ?? throw .bad_format        // `throw` is an expression
+    let format = sniff(data) ?? throw .badFormat        // `throw` is an expression
+    // `return` takes an Image. errors only leave through `try` and `throw`,
+    // so `return img.decode(data, format)` without the `try` won't compile.
     return try img.decode(data, format)
 }
 
-fn errors_demo(path str) {
+fn errorsDemo(path str) {
     // handle an error right here
-    let data = io.read_file(path) catch e {
+    let data = io.readFile(path) catch e {
         print("couldn't read {path}: {e}")
         return
     }
 
     // fall back to a default (works on ^T and ?T)
-    let retries = os.env("RETRIES")?.parse_int() ?? 3
+    let retries = os.env("RETRIES")?.parseInt() ?? 3
 
     // match on success/failure, down to a specific error variant
-    match decode_upload(data) {
+    match decodeUpload(data) {
         ok(image)           => print("decoded {image.w}x{image.h}")
-        err(.too_large(n))  => print("too big by {(n - MAX_UPLOAD) / MB} MB")
+        err(.tooLarge(n))  => print("too big by {(n - MAX_UPLOAD) / MB} MB")
         err(e)              => print("failed: {e}")
     }
 
     // optionals
     let mime = sniff(data)?.mime() ?? "application/octet-stream"
-    if let f = sniff(data) { print("format: {f}") }
-    let f = sniff(data) else { return }                  // unwrap or bail
+    if let some(f) = sniff(data) { print("format: {f}") }
+    let f = sniff(data) ?? return                        // unwrap or bail: `return` is an expression
     print("{mime} {f} {retries}")
 }
 
 // `note` attaches a message to an error on its way up (like Go's fmt.Errorf("...: %w", err)):
 //   error: No such file or directory
 //     note: reading /tmp/cat.png
-fn read_upload(path str) ^Image {
-    return try decode_upload(io.read_file(path)) note "reading {path}"
-}
+fn readUpload(path str) ^Image =>
+    try decodeUpload(io.readFile(path)) note "reading {path}"
 
 
 // =====================================================================
@@ -406,17 +703,17 @@ fn status(res UploadError^?Thumb) str => match res {
     ok(some(t)) if t.bytes.len > MB => "{t.id}: large"
     ok(some(t))                     => "{t.id}: ok"
     ok(none)                        => "skipped"
-    err(.too_large(n))              => "too large ({n / MB} MB)"
+    err(.tooLarge(n))              => "too large ({n / MB} MB)"
     err(e)                          => "failed: {e}"
 }
 
 // patterns work outside `match` too
-fn resize_width(job Job) ?int {
-    let .resize{width, ..} = job else { return none }
-    return width
+fn resizeWidth(job Job) ?int {
+    if let .resize{width, ..} = job { return width }
+    return none
 }
 
-fn first_png(paths []str) ?str {
+fn firstPng(paths []str) ?str {
     for p in paths {
         if let [.., "png"] = p.split(".") { return p }
     }
@@ -428,10 +725,10 @@ fn first_png(paths []str) ?str {
 // 6. VALUE SEMANTICS, BORROWS, MOVES, CLEANUP
 // =====================================================================
 
-fn value_semantics_demo() {
+fn valueSemanticsDemo() {
     var a = [1, 2, 3]
-    var b = a                  // b is its own value (copy-on-write, so no copy yet)
-    b.append(4)                // b gets its own buffer now; a is untouched
+    var b = a                  // `a` is used again below, so this is a real copy (on --explain-costs)
+    b.append(4)                // a is untouched
     print("{a} {b}")           // [1, 2, 3] [1, 2, 3, 4]
 
     bump(mut a, 10)            // `mut` at the call site: "this call may change a"
@@ -454,12 +751,18 @@ fn bump(mut xs []int, n int) {
     }
 }
 
-fn ownership_demo() {
-    let image = Image{size: Size{w: 800, h: 600}, format: .png, pixels: []}
+fn ownershipDemo() {
+    let image = Image{size: .{w: 800, h: 600}, format: .png, pixels: []}
     archive(image)             // last use of `image`, so it's MOVED: zero copies
-    // print(image.w)          // ✗ compile error: `image` was moved into `archive` above
-    //                         //   help: use `archive(image.copy())` to keep your own
+    // print(image.w)          // if you add this line, the call above copies `image` instead
+    //                         // (one copy, like a Rust .clone(), listed by --explain-costs)
+
+    let tmp = TempFile{path: "/tmp/x"}
+    keepTemp(tmp)              // TempFile has a `drop`, so it can't be copied: this is a move
+    // print(tmp.path)         // ✗ compile error: `tmp` was moved into `keepTemp` above
 }
+
+fn keepTemp(take t TempFile) { }
 
 fn archive(take image Image) {
     // this function owns `image`; it's freed when this function is done with it
@@ -471,40 +774,155 @@ struct TempFile {
     pub path str
 
     fn drop(mut self) {
-        io.remove(self.path) catch {}
+        io.remove(self.path) ?? {}       // or do nothing
     }
 }
 
-fn temp_demo() ^void {
-    let tmp = TempFile{path: "/tmp/upload_{time.now().unix_nanos()}"}
-    try io.write_file(tmp.path, b"scratch")
-    print("{try io.read_file(tmp.path).len} bytes")
+fn tempDemo() ^void {
+    let tmp = TempFile{path: "/tmp/upload_{time.now().unixNanos()}"}
+    try io.writeFile(tmp.path, b"scratch")
+    print("{try io.readFile(tmp.path).len} bytes")
 }   // tmp's last use was the line above, so the file was removed right there
 
 // `keep` holds a value alive to the end of the block, for things you hold
 // for their side effect and never touch again (a lock file, a timer, a guard).
-fn exclusive_job() ^void {
-    let lock = try sync.FileLock("/tmp/thumbs.lock")
+fn exclusiveJob() ^void {
+    let lock = try sync.fileLock("/tmp/thumbs.lock")
     keep lock                  // without this, `lock` would be dropped right here (never used again)
-    try regenerate_all()
+    try regenerateAll()
 }   // released here
 
-fn regenerate_all() ^void {
+fn regenerateAll() ^void {
     // ...
 }
 
 
 // =====================================================================
-// 7. EVERYDAY ERGONOMICS
+// 7. SHARED STATE
+// =====================================================================
+// values are copies, so two variables never see each other's changes. that's what keeps
+// everything above simple, and it's right almost all the time. when you DO want one thing
+// that several places see and change (a tree with parent links, a graph, a cache, a
+// callback's state), say so:
+//
+//   shared x       reference-counted and read-only. storing a handle (in a variable, field or list)
+//                  bumps the refcount. passing one to a param doesn't: params borrow, so a call
+//                  costs what Rust's &Rc<T> costs.
+//   shared mut x   reference-counted and mutable. read and write it like the value it holds.
+//   weak T         a link to a `shared mut T` that doesn't keep it alive. weak(x) makes one.
+//
+// rules
+//   - each access to a `shared mut` (one read, one write, one method call) is exclusive while
+//     it lasts. a read BORROWS: for its statement, or for a whole loop when you iterate. nothing
+//     is copied, and what you read can't change under you. the cost is one flag check, the
+//     same as Rust's RefCell. to keep a value past the borrow, assign it (that copies, as usual).
+//   - `lock x as mut v { }` makes several steps one access. inside, you use `v`; touching `x`
+//     itself in there is a compile error.
+//   - two accesses to one object overlap when one starts before the other ends: appending to
+//     `node.children` while a loop is reading it, or a `mut self` method that walks up to its
+//     parent and back down to itself. where the compiler can see the overlap, it's a compile
+//     error. where it can't, it panics, like an out-of-bounds index.
+//   - if a `shared mut` crosses tasks, the compiler adds a mutex and an atomic refcount. on one
+//     task it's a plain count and flag. you write the same code either way.
+//   - back-to-back accesses to the same `shared mut`, with no blocking call and no other lock
+//     between them, are ONE access: one lock, one flag check. that's a language rule, not an
+//     optimization, so you get it every time. it's what a careful Rust programmer gets from
+//     calling lock() once.
+//     it's a SPEED guarantee, not a correctness one. add a blocking call between the steps
+//     (a log line, a channel send) and they're separate again. if other code must never see
+//     the halfway state, put the steps in a `lock`: that's the only way to say "together".
+//   - only a `shared mut` can form a cycle (you have to change something to close the loop),
+//     so links that point back (parents, owners, observers) are `weak`. debug builds report
+//     anything still alive at exit, with the line that made it, so a leaked cycle is easy to find.
+//   - `x = otherHandle` re-points a handle, and needs `var`. `x = value`, `x.f = value` and
+//     `x += 1` change the object, and work on a `let`.
+//   - `==` compares values, like everywhere else. `a.same(b)` asks if two handles are one object.
+
+pub struct Node {
+    pub name     str
+    pub children []shared mut Node
+    pub parent   weak Node              // empty for the root: a weak's zero value is empty
+}
+
+// a handle is passed like any value. you change the object, not the handle,
+// so there's no `mut` here and none at the call site.
+fn addChild(parent shared mut Node, name str) shared mut Node {
+    let child = shared mut Node{name, parent: weak(parent)}
+    parent.children.append(child)
+    return child
+}
+
+// a weak reads like an optional: it's `none` once its target is gone.
+fn path(node shared mut Node) str {
+    if let some(p) = node.parent { return "{path(p)}/{node.name}" }
+    return node.name
+}
+
+fn treeDemo() {
+    let root  = shared mut Node{name: "photos"}
+    let trips = addChild(root, "trips")
+    let tokyo = addChild(trips, "tokyo")
+
+    tokyo.name = "tokyo-2026"                         // every handle to it sees the change
+    print(path(tokyo))                                // photos/trips/tokyo-2026
+    print(root.children[0].children[0].name)          // tokyo-2026
+    assert root.children[0].same(trips)
+
+    // these three lines are one access to `tokyo`: one flag check, not three
+    // (and one lock, if `tokyo` crossed tasks)
+    tokyo.name = "tokyo"
+    tokyo.children = []
+    let n = tokyo.children.len
+
+    // for c in trips.children {
+    //     trips.children.append(c)   ✗ compile error: `trips.children` is borrowed by the loop
+    // }                                help: loop over a copy: `for c in trips.children.copy()`
+    print("{n}")
+}   // the parent links are weak, so the whole tree is freed after the last handle's last use
+
+// --- callbacks: closures that outlive the function that made them ---------
+// a closure that escapes keeps its own copies of what it captures, so it can't change
+// them. to keep state between calls, capture a `shared mut`.
+fn makeCounter() fn() int {
+    let n = shared mut 0
+    return () => {
+        n += 1
+        return n                                      // reading gives the int
+    }
+}
+// with `var n = 0` instead:
+//   ✗ compile error: this closure escapes, so it has its own copy of `n` and can't change it
+//     help: use `let n = shared mut 0` to share it with the closure
+
+// --- read-only sharing across tasks --------------------------------------
+// the compiler picks a non-atomic refcount if a value never crosses tasks, atomic if it does.
+fn sharedDemo() ^void {
+    let logo = shared try io.readFile("logo.png")
+    try scope {
+        for i in 0..4 {
+            spawn uploadCopy(logo, "logo_{i}.png")   // crosses tasks, so atomic rc, chosen for you
+        }
+    }
+}
+
+fn uploadCopy(data shared []byte, name str) ^void {
+    try io.writeFile("{DESKTOP}/{name}", data)
+}
+
+
+// =====================================================================
+// 8. EVERYDAY ERGONOMICS
 // =====================================================================
 
-// default + named arguments (same syntax as struct fields)
-fn thumb_name(id str, width int = THUMB_SIZE, format Format = .webp) str =>
+// default + named arguments (same syntax as struct fields).
+// a param with a default is only ever passed by name, one without only by position,
+// so every call to a function reads the same way.
+fn thumbName(id str, width int = THUMB_SIZE, format Format = .webp) str =>
     "{id}_{width}.{format}"
 
-fn ergonomics_demo() {
-    print(thumb_name("cat"))                          // cat_256.webp
-    print(thumb_name("cat", format: .png))            // cat_256.png
+fn ergonomicsDemo() {
+    print(thumbName("cat"))                          // cat_256.webp
+    print(thumbName("cat", format: .png))            // cat_256.png
 
     // closures
     let sizes   = [64, 128, 256]
@@ -513,7 +931,7 @@ fn ergonomics_demo() {
     let total   = sizes.sum()
 
     // tuples and multiple returns
-    let (lo, hi) = min_max(sizes)
+    let (lo, hi) = minMax(sizes)
 
     // slices and ranges
     let tail  = sizes[1..]                            // [128, 256]
@@ -521,9 +939,9 @@ fn ergonomics_demo() {
 
     // map literals
     var counts = Map[str, int]{"png": 0, "jpeg": 0}
-    counts["png"]++
+    counts["png"] += 1
 
-    // struct literal shorthand: `id` means `id: id`
+    // struct literal shorthand: `id` means `id: id` (and writing `id: id` is an error)
     let id = "abc"
     let t  = Thumb{id, format: .png, bytes: []}
 
@@ -536,7 +954,7 @@ fn ergonomics_demo() {
     print("{doubled} {big} {total} {lo}..{hi} {tail} {first} {counts} {t.id} {timeout} {body}")
 }
 
-fn min_max(xs []int) (int, int) {
+fn minMax(xs []int) (int, int) {
     var lo = xs[0]
     var hi = xs[0]
     for x in xs[1..] {
@@ -548,9 +966,9 @@ fn min_max(xs []int) (int, int) {
 
 // resources close themselves when they're dropped (after their last use).
 // `defer` is still there for things that aren't resources.
-fn append_log(line str) ^void {
+fn appendLog(line str) ^void {
     let start = time.now()
-    defer print("log write took {time.since(start)}")
+    defer print("log write took {time.now() - start}")
 
     var f = try io.open("uploads.log", .append)
     try f.write("{line}\n")
@@ -558,26 +976,27 @@ fn append_log(line str) ^void {
 
 
 // =====================================================================
-// 8. GENERICS, INTERFACES, ITERATORS, COMPTIME
+// 9. GENERICS, INTERFACES, ITERATORS, COMPTIME
 // =====================================================================
 
 fn largest[T: Ord](xs []T) ?T {
-    var best = xs.first() else { return none }
+    var best = xs.first() ?? return none
     for x in xs[1..] {
         if x > best { best = x }
     }
     return best
 }
 
-// an interface type as a parameter is STATIC by default: the compiler makes a
-// specialized copy per concrete type, so `enc.encode` is a direct, inlinable call.
-fn save(enc Encoder, image Image, path str) ^void {
-    try io.write_file(path, enc.encode(image))
+// an interface as a type bound is STATIC: the compiler makes a specialized copy
+// per concrete type, so `enc.encode` is a direct, inlinable call.
+fn save[E: Encoder](enc E, image Image, path str) ^void {
+    try io.writeFile(path, enc.encode(image))
 }
 
-// `dyn` when you actually need a mix of types at runtime (one vtable call per use).
-fn encode_all(image Image) ^[][]byte {
-    let encoders []dyn Encoder = [PngEncoder{}, JpegEncoder{quality: 80}]
+// an interface used as a plain type is DYNAMIC: a mix of types at runtime,
+// one vtable call per use.
+fn encodeAll(image Image) ^[][]byte {
+    let encoders []Encoder = [PngEncoder{}, JpegEncoder{quality: 80}]
     return try encoders.map(e => e.encode(image))
 }
 
@@ -592,12 +1011,9 @@ fn debug[T](x T) {
 }
 
 // --- iterators ------------------------------------------------------------
-// any type with `fn next(mut self) ?T` works in a `for` loop
-// (the `Words` splitter in the speed section is one).
-//
-// generators: `yield` turns a function into an iterator. it compiles to a small
-// state-machine struct: no heap allocation, no threads, and it inlines like a
-// hand-written loop.
+// `yield` turns a function into an iterator (an Iter[T]), and it's the only way
+// to write one. it compiles to a small state-machine struct: no heap allocation,
+// no threads, and it inlines like a hand-written loop.
 fn chunks(data []byte, size int) Iter[[]byte] {
     var i = 0
     while i < data.len {
@@ -607,14 +1023,15 @@ fn chunks(data []byte, size int) Iter[[]byte] {
 }
 
 fn fib() Iter[u64] {
-    var (a, b) = (u64(0), u64(1))
-    loop {
+    var a u64 = 0
+    var b u64 = 1
+    while true {
         yield a
         (a, b) = (b, a + b)
     }
 }
 
-fn iter_demo() {
+fn iterDemo() {
     for c in chunks(b"hello world", 4) {
         print("{c.len}")                                   // 4 4 3
     }
@@ -622,8 +1039,8 @@ fn iter_demo() {
     // iterator chains are lazy and fuse into ONE loop at compile time:
     // no intermediate lists, no closures left at runtime.
     let first10 = fib().take(10).collect()                 // [0, 1, 1, 2, 3, 5, 8, 13, 21, 34]
-    let even_sum = fib().filter(x => x % 2 == 0).take(5).sum()
-    print("{first10} {even_sum}")
+    let evenSum = fib().filter(x => x % 2 == 0).take(5).sum()
+    print("{first10} {evenSum}")
 }
 
 test "fib" {
@@ -632,17 +1049,17 @@ test "fib" {
 
 
 // =====================================================================
-// 9. SPEED (levels 1-3). none of this is needed for correct code.
+// 10. SPEED (levels 1-3). none of this is needed for correct code.
 //    it's here for when you want the last 2x.
 // =====================================================================
 
 // --- regions: arena allocation as a block --------------------------
 // everything allocated inside is bump-allocated and freed in one shot.
 // a value escaping the region must be `.copy()`'d out; anything else is a compile error.
-fn handle_upload(req http.Request) ^http.Response {
+fn handleUpload(req http.Request) ^http.Response {
     region {
-        let form  = try req.parse_multipart()
-        let image = try decode_upload(form["file"])
+        let form  = try req.parseMultipart()
+        let image = try decodeUpload(form["file"])
         let small = img.resize(image, THUMB_SIZE, image.h * THUMB_SIZE / image.w)
         let bytes = try JpegEncoder{}.encode(small)
         return .{status: 200, body: bytes.copy()}       // type inferred: http.Response
@@ -667,10 +1084,10 @@ fn step(mut ps []Particle, dt f64) {
 }
 
 // --- bounds checks: proven away, not turned off ----------------------
-fn add_into(mut dst []f32, src []f32) {
+fn addInto(mut dst []f32, src []f32) {
     assert dst.len == src.len       // one check up front...
-    for i in dst.indices {          // ...and `i` is a proven-in-range index type,
-        dst[i] += src[i]            // so neither access is checked inside the loop
+    for i in 0..dst.len {           // ...so the compiler knows `i` is in range for both,
+        dst[i] += src[i]            // and neither access is checked inside the loop
     }
 }
 
@@ -691,25 +1108,24 @@ fn dot(a []f32, b []f32) f32 {
 // --- compile-time specialization ---------------------------------------
 fn checksum(data []byte) u32 {
     comptime if cpu.has(.sse42) {
-        return cpu.crc32c_hw(data)                    // only compiled in on CPUs that have it
+        return cpu.crc32cHw(data)                    // only compiled in on CPUs that have it
     } else {
         return data.crc32()
     }
 }
 
 // --- allocation guarantees -------------------------------------------
-@no_alloc    // compile error if this, or anything it calls, touches the heap
-fn sum_lengths(chunks [][]byte) int {
+@noAlloc    // compile error if this, or anything it calls, touches the heap
+fn sumLengths(chunks [][]byte) int {
     var n = 0
     for c in chunks { n += c.len }
     return n
 }
 
 // --- integer overflow ---------------------------------------------------
-// plain + - * panic on overflow in debug AND release, unlike Rust's release builds,
-// which wrap silently. the compiler removes every check it can prove unnecessary,
-// and ranged types (section 3) make that most of them.
-// when you WANT wrapping or saturation, say so:
+// plain + - * panic on overflow in debug builds and wrap in release, exactly like Rust,
+// so release arithmetic costs nothing extra. debug builds catch the bugs.
+// when you WANT wrapping or saturation, say so, and it behaves the same in every build:
 fn fnv1a(data []byte) u64 {
     var h u64 = 0xcbf29ce484222325
     for b in data {
@@ -721,35 +1137,19 @@ fn fnv1a(data []byte) u64 {
 
 fn brighten(px u8, by u8) u8 => px +| by             // saturating: 250 +| 10 == 255
 
-fn safe_total(a int, b int) ?int => a.checked_add(b) // none instead of a panic
+fn safeTotal(a int, b int) ?int => a.checkedAdd(b) // none instead of a panic
 
 test "overflow ops" {
     assert fnv1a(b"") == 0xcbf29ce484222325
     assert brighten(250, 10) == 255
-    assert safe_total(int.max, 1) == none
+    assert safeTotal(int.max, 1) == none
 }
 
-// --- benchmarks live next to the code too: `tern bench` --------------------
+// --- benchmarks live next to the code too: `hyacinth bench` --------------------
 bench "crc32, 1 MB" (b) {
     let data = []byte.filled(MB, 0xAB)
     b.bytes(MB)                                      // report throughput in MB/s
     b.loop(() => data.crc32())
-}
-
-// --- shared ownership (level 1) --------------------------------------
-// `shared T` is reference-counted and immutable. the compiler picks
-// non-atomic refcounts if the value never crosses tasks, atomic if it does.
-fn shared_demo() ^void {
-    let logo = shared try io.read_file("logo.png")
-    scope {
-        for i in 0..4 {
-            spawn upload_copy(logo, "logo_{i}.png")   // crosses tasks, so atomic rc, chosen for you
-        }
-    }
-}
-
-fn upload_copy(data shared []byte, name str) ^void {
-    try io.write_file("{DESKTOP}/{name}", data)
 }
 
 // --- projections: return a borrow with zero annotations ------------------
@@ -758,32 +1158,34 @@ pub struct Gallery {
 
     // `view` = borrowed from `self`. callers can use it but not store it,
     // so there's nothing to annotate and it can never dangle.
-    pub fn largest(self) ?view Image => self.images.max_by(i => i.area())
+    pub fn largest(self) ?view Image => self.images.maxBy(i => i.area())
 }
 
 // --- stored references (level 2): the ONLY place lifetimes show up ---------
 // a zero-copy word splitter that holds a reference to its input.
 pub struct Words['src] {
     text &'src str
-    pos  int
 
-    pub fn next(mut self) ?&'src str {
-        while self.pos < self.text.len && self.text[self.pos] == b' ' { self.pos++ }
-        if self.pos >= self.text.len { return none }
-        let start = self.pos
-        while self.pos < self.text.len && self.text[self.pos] != b' ' { self.pos++ }
-        return &self.text[start..self.pos]            // a slice of the original: no copy
+    pub fn all(self) Iter[&'src str] {
+        var pos = 0
+        while true {
+            while pos < self.text.len && self.text[pos] == b' ' { pos += 1 }
+            if pos >= self.text.len { return }
+            let start = pos
+            while pos < self.text.len && self.text[pos] != b' ' { pos += 1 }
+            yield &self.text[start..pos]              // a slice of the original: no copy
+        }
     }
 }
 
 // --- dereferencing ---------------------------------------------------------
 // `.` sees through references, so fields and methods work as if `w` were a str.
 // write `*` only when you want the value itself, e.g. to keep it after the borrow ends.
-fn first_word(text str) ?str {
-    var words = Words{text: &text}                   // `pos` starts at its zero value
-    let w = words.next() else { return none }        // w is a &str into `text`
+fn firstWord(text str) ?str {
+    let words = Words{text: &text}
+    let w = words.all().first() ?? return none       // w is a &str into `text`
     print("{w.len} chars, {w.upper()}")              // auto-deref: no `*` needed
-    let owned str = *w                               // the str itself (copy-on-write, so cheap)
+    let owned = *w                                   // the str itself: a real copy of the bytes
     return owned                                     // ✓ `owned` doesn't borrow `text`
     // return w                                      // ✗ compile error: expected str, got &str
     //                                               //   help: use `*w` to return the value
@@ -797,7 +1199,7 @@ fn zero(mut buf []byte) {
 }
 
 // raw pointers never auto-deref, and every `*` on one is `unsafe`.
-fn first_byte(buf []byte) ?u8 {
+fn firstByte(buf []byte) ?u8 {
     if buf.len == 0 { return none }
     return unsafe { *buf.ptr }                        // unchecked read
 }
@@ -808,88 +1210,88 @@ fn poke(p *u32, v u32) {
 
 
 // =====================================================================
-// 10. CONCURRENCY
+// 11. CONCURRENCY
 // =====================================================================
-/*
- tasks
-   - `spawn` starts a lightweight task (M:N scheduled across cores, like goroutines).
-   - blocking I/O just parks the task. there is no async/await and no "function colors":
-     any function can be called from any task.
-   - the compiler computes each task's max stack size when it can (no recursion or
-     dynamic dispatch on the path), so most tasks get an exactly-sized stack instead
-     of a growable one.
-   - with `@no_runtime pkg ...` (embedded, kernels), `spawn` maps to OS threads and everything
-     else still works.
+// tasks
+//   - `spawn` starts a lightweight task (M:N scheduled across cores, like goroutines).
+//   - blocking I/O just parks the task. there is no async/await and no "function colors":
+//     any function can be called from any task.
+//   - the compiler computes each task's max stack size when it can (no recursion or
+//     dynamic dispatch on the path), so most tasks get an exactly-sized stack instead
+//     of a growable one.
+//   - with `@noRuntime pkg ...` (embedded, kernels), `spawn` maps to OS threads and everything
+//     else still works.
+//
+// structure
+//   - `spawn` only works inside a `scope { }`. a scope waits for all of its tasks.
+//   - if any task fails (returns an error), its siblings are cancelled and the
+//     error comes out of the scope, so `try scope { }` just works.
+//   - `scope(timeout: 5s) { }` cancels everything still running after 5s.
+//   - cancelled tasks see `.cancelled` from their next blocking call.
+//
+// context (Go's context.Context, without passing it anywhere)
+//   - every task has a context: an optional deadline, a cancellation signal,
+//     and typed values. `spawn` inherits the current one automatically.
+//   - `scope(timeout: ..)` narrows it for everything inside. there's no `deadline:` version:
+//     for a fixed instant, it's `timeout: when - time.now()`.
+//   - read it with the built-in `ctx`:
+//       ctx.check()       throws .cancelled if cancelled or past the deadline
+//       ctx.done()        a channel that fires on cancellation (for `select`)
+//       ctx.deadline()    ?time.Instant
+//       ctx.get(KEY)      ?T, using a typed key, so there's no casting
+//   - `with KEY = value { }` sets a value for everything inside, spawned tasks included.
+//   - `scope(detach: true) { }` starts fresh, for work that must outlive a cancellation.
+//   - a context is never a value you pass around. `ctx` is the only way to reach it.
+//   - cost: one pointer in task-local storage. code that never reads `ctx` pays nothing.
+//     cancellation is cooperative: std blocking calls check it, hot loops call ctx.check().
+//
+// sharing (data races are compile errors)
+//   - tasks may READ anything from outside the scope (it's guaranteed to outlive them).
+//   - tasks may NOT mutate outside variables. for that use:
+//       channels        move data between tasks
+//       shared mut T    the compiler adds the mutex (section 7). `lock x as mut v { }` for multi-step updates
+//       sync.Atomic[T]  a single counter or flag, lock-free
+//   - there's no sync.Mutex: `shared mut` is the mutex, so there's one way to share state.
+//     back-to-back accesses with nothing blocking between them take the lock once (section 7).
+//   - channel sends MOVE. after `tx <- buf`, the sender can't use `buf`.
+//
+// channels
+//   - `let (tx, rx) = chan[T](cap: 64)` makes a pair: a Sender[T] and a Receiver[T].
+//   - both ends can be copied (many senders, many receivers).
+//   - a channel closes when its last sender is dropped, so `for x in rx`
+//     ends by itself. there's no manual close().
 
- structure
-   - `spawn` only works inside a `scope { }`. a scope waits for all of its tasks.
-   - if any task fails (returns an error), its siblings are cancelled and the
-     error comes out of the scope, so `try scope { }` just works.
-   - `scope(timeout: 5s) { }` cancels everything still running after 5s.
-   - cancelled tasks see `.cancelled` from their next blocking call.
-
- context (Go's context.Context, without passing it everywhere)
-   - every task has a context: an optional deadline, a cancellation signal,
-     and typed values. `spawn` inherits the current one automatically.
-   - `scope(timeout: ..)` / `scope(deadline: ..)` narrow it for everything inside.
-   - read it with the built-in `ctx`:
-       ctx.check()       throws .cancelled if cancelled or past the deadline
-       ctx.done()        a channel that fires on cancellation (for `select`)
-       ctx.deadline()    ?time.Instant
-       ctx.get(KEY)      ?T, using a typed key, so there's no casting
-       ctx.current()     the context as a value, to pass around explicitly
-   - `with KEY = value { }` sets a value for everything inside, spawned tasks included.
-   - `scope(ctx: .background) { }` detaches work that must outlive a cancellation.
-   - `scope(ctx: c) { }` runs under a context you were handed (explicit Go style).
-   - cost: one pointer in task-local storage. code that never reads `ctx` pays nothing.
-     cancellation is cooperative: std blocking calls check it, hot loops call ctx.check().
-
- sharing (data races are compile errors)
-   - tasks may READ anything from outside the scope (it's guaranteed to outlive them).
-   - tasks may NOT mutate outside variables. for that use:
-       channels      move data between tasks
-       sync.Mutex[T] the mutex OWNS the data; `lock m as mut x { }` to touch it
-       sync.Atomic[T]
-   - channel sends MOVE. after `tx <- buf`, the sender can't use `buf`.
-
- channels
-   - `let (tx, rx) = chan[T](cap: 64)` makes a pair: a Sender[T] and a Receiver[T].
-   - both ends can be copied (many senders, many receivers).
-   - a channel closes when its last sender is dropped, so `for x in rx`
-     ends by itself. there's no manual close().
-*/
-
-fn worker(jobs Receiver[Job], results Sender[^Thumb], enc Encoder) {
+fn worker[E: Encoder](jobs Receiver[Job], results Sender[^Thumb], enc E) {
     for job in jobs {                                 // ends when `jobs` closes
         match job {
-            .thumbnail{id, path}     => results <- make_thumb(id, path, THUMB_SIZE, enc)
-            .resize{id, path, width} => results <- make_thumb(id, path, width, enc)
+            .thumbnail{id, path}     => results <- makeThumb(id, path, THUMB_SIZE, enc)
+            .resize{id, path, width} => results <- makeThumb(id, path, width, enc)
             .shutdown                => return
         }
     }
 }
 
-fn make_thumb(id str, path str, width int, enc Encoder) ^Thumb {
-    let image = try read_upload(path)
+fn makeThumb[E: Encoder](id str, path str, width int, enc E) ^Thumb {
+    let image = try readUpload(path)
     let small = img.resize(image, width, image.h * width / image.w)
-    return Thumb{id, format: enc.format(), bytes: try enc.encode(small)}
+    return .{id, format: enc.format(), bytes: try enc.encode(small)}
 }
 
-fn move_demo(out Sender[[]byte]) ^void {
-    let buf = try io.read_file("hello.png")
+fn moveDemo(out Sender[[]byte]) ^void {
+    let buf = try io.readFile("hello.png")
     out <- buf                 // buf moves into the channel: only a pointer is passed
     // print(buf.len)          // ✗ compile error: `buf` was moved into `out` above
 }
 
-fn race_demo() {
+fn raceDemo() {
     var count = 0
     scope {
-        // spawn { count++ }
+        // spawn { count += 1 }
         //   ✗ compile error: `count` is mutated by a spawned task
-        //     help: use `sync.Atomic[int]` or `sync.Mutex[int]`, or send results over a channel
+        //     help: use `shared mut 0` or `sync.Atomic[int]`, or send results over a channel
     }
 
-    let hits = sync.Atomic[int](0)
+    let hits = sync.Atomic[int]{}                   // zero value: 0
     scope {
         for _ in 0..8 {
             spawn { for _ in 0..1000 { hits.add(1) } }
@@ -897,25 +1299,32 @@ fn race_demo() {
     }
     assert hits.load() == 8000
 
-    // the mutex owns the map. `c` only exists inside the block,
-    // so you can't forget to unlock or keep a reference after unlocking.
-    let cache = sync.Mutex[Map[str, int]]{}
+    // `cache` crosses tasks, so the compiler gives it a mutex. back-to-back accesses
+    // like `cache[name] = 1` take it once for the whole run.
+    // `lock` holds it across several steps: check-then-insert can't race.
+    // `c` only exists inside the block, so you can't forget to unlock or keep it after.
+    let cache = shared mut Map[str, int]{}
     scope {
-        for name in ["a", "b", "c"] {
+        for name in ["a", "b", "c", "a"] {
             spawn {
-                lock cache as mut c { c[name] = name.len }
+                lock cache as mut c {
+                    if !c.contains(name) { c[name] = name.len }
+                }
             }
         }
     }
-    print("{count} {cache.into_inner()}")
+    print("{count} {cache}")
 }
 
 // `select` waits on several channel operations at once.
 fn watchdog(heartbeats Receiver[str]) {
-    loop {
+    while true {
         select {
             name = <-heartbeats  => print("{name} is alive")
-            <-time.after(5s)     => { print("no heartbeat for 5s"); return }
+            <-time.after(5s)     => {
+                print("no heartbeat for 5s")
+                return
+            }
             <-ctx.done()         => return            // our scope was cancelled or timed out
         }
     }
@@ -925,11 +1334,9 @@ fn watchdog(heartbeats Receiver[str]) {
 
 // no ctx parameter: http.get sees the deadline from the surrounding scope
 // and throws .cancelled once it passes.
-fn fetch(url str) ^[]byte {
-    return try http.get(url)
-}
+fn fetch(url str) ^[]byte => try http.get(url)
 
-fn fetch_all(urls []str) ^void {
+fn fetchAll(urls []str) ^void {
     try scope(timeout: 5s) {
         for url in urls {
             spawn fetch(url)
@@ -948,58 +1355,45 @@ fn crunch(data []byte) ^u32 {
 }
 
 // typed values: no `any`, no casts.
-const REQUEST_ID = ctx.key[str]("request_id")
+const REQUEST_ID ctx.Key[str] = "request_id"
 
 fn handle(req http.Request) ^http.Response {
-    with REQUEST_ID = req.header("X-Request-Id") ?? new_request_id() {
+    with REQUEST_ID = req.header("X-Request-Id") ?? newRequestId() {
         log("upload started")
-        return try handle_upload(req)               // everything in here sees REQUEST_ID
+        return try handleUpload(req)               // everything in here sees REQUEST_ID
     }
 }
 
 fn log(msg str) {
     let id = ctx.get(REQUEST_ID) ?? "-"
-    if let d = ctx.deadline() {
+    if let some(d) = ctx.deadline() {
         print("[{id}] {msg} ({d - time.now()} left)")
     } else {
         print("[{id}] {msg}")
     }
 }
 
-fn new_request_id() str => "req_{time.now().unix_nanos()}"
+fn newRequestId() str => "req_{time.now().unixNanos()}"
 
 // detach: this must finish even if the request that triggered it is cancelled.
-fn record_upload(name str) {
-    scope(ctx: .background) {
-        spawn append_log("uploaded {name}")
+fn recordUpload(name str) {
+    scope(detach: true) {
+        spawn appendLog("uploaded {name}")
     }
-}
-
-// fully explicit Go style, for libraries that want it.
-fn fetch_with(c Context, url str) ^[]byte {
-    try scope(ctx: c.with_timeout(2s)) {
-        return try http.get(url)
-    }
-}
-
-fn explicit_demo() ^void {
-    let c = ctx.current()                           // the current context as a value
-    let page = try fetch_with(c, "https://example.com")
-    print("{page.len} bytes")
 }
 
 // task handles: when you want a value back from one task
-fn handle_demo() ^void {
+fn handleDemo() ^void {
     scope {
-        let a = spawn read_upload("a.png")
-        let b = spawn read_upload("b.png")
+        let a = spawn readUpload("a.png")
+        let b = spawn readUpload("b.png")
         let (ia, ib) = try (a.wait(), b.wait())       // one `try` covers both. both run in parallel
         print("{ia.area() + ib.area()} pixels")
     }
 }
 
 // data parallelism: split work across cores without writing tasks yourself
-fn checksums(files [][]byte) []u32 => files.par_map(f => f.crc32())
+fn checksums(files [][]byte) []u32 => files.parMap(f => f.crc32())
 
 test "parallel checksums" {
     assert checksums([b"123456789"]) == [0xCBF43926]
@@ -1007,55 +1401,58 @@ test "parallel checksums" {
 
 
 // =====================================================================
-// 11. PACKAGES, VISIBILITY, INTEROP, TOOLING
+// 12. PACKAGES, VISIBILITY, INTEROP, TOOLING
 // =====================================================================
-/*
- packages
-   - one folder = one package; the `pkg` line names it.
-   - imports are paths: "std/io", "cate/storage", "github.com/someone/lib".
-     remote imports are fetched and pinned in a lockfile, like Go modules.
-   - `import png "std/img/png"` renames an import.
+// packages
+//   - one folder = one package; the `pkg` line names it.
+//   - imports are paths: "std/io", "cate/storage", "github.com/someone/lib".
+//     remote imports are fetched and pinned in a lockfile, like Go modules.
+//   - all imports go in the one `import ( )` block at the top, even a single one.
+//     `png "std/img/png"` inside it renames an import.
+//
+// visibility
+//   - private to the package by default.
+//   - `pub`        visible to anyone who imports the package.
+//   - `pub(mod)`   visible to every package in THIS project, but not to outside users.
+//                  (for helpers your own packages share but you don't want to support publicly)
+//   - only `pub` decides visibility. a name's case never does (functions are always camelCase).
+//
+// interop
+//   - `zlib "zlib.h"` in the import block reads a C header directly; it's the only way to call C,
+//     so there are no hand-written bindings to get wrong. `@link("z")` on the import
+//     names the library to link. calling C is `unsafe` (the compiler can't check C).
+//   - `@export("C")` exposes a function with the C ABI, so C, Python, Go, etc. can call it.
+//
+// tooling (one binary, like `go`)
+//   - hyacinth run | build | test | bench | fmt | doc
+//   - debug builds use a fast backend (Cranelift-style) with every check on, for quick compiles.
+//   - release builds use LLVM with whole-program optimization and link-time optimization,
+//     always, with no flags to remember (in Rust you opt into these, and most projects don't).
+//     `--profile` adds PGO.
+//   - programs ship with a fast general-purpose allocator (mimalloc-class) instead of the
+//     system malloc, with a cache per thread so tasks don't fight over it. in allocation-heavy
+//     code that alone is often a 10-30% gap over a default Rust build.
+//     `@allocator(.system)` or your own on the `pkg` line swaps it (embedded, kernels).
+//   - `hyacinth build --explain-costs` lists every implicit copy, refcount, heap allocation and
+//     bounds check left in the binary, per line: the "where did my speed go" report.
+//   - `hyacinth fmt` has no options. there's one style.
 
- visibility
-   - private to the package by default.
-   - `pub`        visible to anyone who imports the package.
-   - `pub(mod)`   visible to every package in THIS project, but not to outside users.
-                  (for helpers your own packages share but you don't want to support publicly)
-
- interop
-   - `extern "C"` declares C functions. calling one is `unsafe` (the compiler can't check C).
-   - `import c "zlib.h"` reads a C header directly, so there are no hand-written bindings.
-   - `@export("C")` exposes a function with the C ABI, so C, Python, Go, etc. can call it.
-
- tooling (one binary, like `go`)
-   - tern run | build | test | bench | fmt | doc
-   - debug builds use a fast backend (Cranelift-style) with every check on, for quick compiles.
-   - release builds use LLVM with whole-program optimization; `--profile` adds PGO.
-   - `tern build --explain-costs` lists every implicit copy, refcount, heap allocation and
-     bounds check left in the binary, per line: the "where did my speed go" report.
-   - `tern fmt` has no options. there's one style.
-*/
-
-@link("z")
-extern "C" fn crc32(crc u64, buf *u8, len u32) u64           // from zlib
-
-fn zlib_crc(data []byte) u32 {
-    return u32(unsafe { crc32(0, data.ptr, u32(data.len)) })
-}
+fn zlibCrc(data []byte) u32 =>
+    u32(unsafe { zlib.crc32(0, data.ptr, u32(data.len)) })          // declared in zlib.h
 
 test "zlib agrees with ours" {
-    assert zlib_crc(b"123456789") == b"123456789".crc32()
+    assert zlibCrc(b"123456789") == b"123456789".crc32()
 }
 
 @export("C")
-pub fn thumb_size() int => THUMB_SIZE                       // callable from C as `thumb_size()`
+pub fn thumbSize() int => THUMB_SIZE                       // callable from C as `thumbSize()`
 
 // shared between this project's packages, hidden from outside users
-pub(mod) fn thumb_path(id str, format Format) str => "{DESKTOP}/thumbs/{id}.{format}"
+pub(mod) fn thumbPath(id str, format Format) str => "{DESKTOP}/thumbs/{id}.{format}"
 
 
 // =====================================================================
-// 12. PUTTING IT TOGETHER: a parallel thumbnail generator
+// 13. PUTTING IT TOGETHER: a parallel thumbnail generator
 //    usage: thumbs cat.png dog.jpg ...
 // =====================================================================
 
@@ -1072,45 +1469,45 @@ fn main() ^void {
         return
     }
 
-    let (job_tx, job_rx) = chan[Job](cap: 64)
-    let (res_tx, res_rx) = chan[^Thumb](cap: 64)
+    let (jobTx, jobRx) = chan[Job](cap: 64)
+    let (resTx, resRx) = chan[^Thumb](cap: 64)
     var stats = Stats{}                               // zero value: 0, 0, []
     let start = time.now()
 
     try scope(timeout: 60s) {
         // workers: one per core, each gets its own copy of the channel ends.
         // JpegEncoder is a concrete type, so `worker` is specialized for it (static dispatch).
-        for _ in 0..os.cpu_count() {
-            spawn worker(job_rx, res_tx, JpegEncoder{quality: 85})
+        for _ in 0..os.cpuCount() {
+            spawn worker(jobRx, resTx, JpegEncoder{quality: 85})
         }
-        // main's own `res_tx` is dropped here (after its last use), so when the
-        // workers finish, `res_rx` closes and the loop below ends.
+        // main's own `resTx` is dropped here (after its last use), so when the
+        // workers finish, `resRx` closes and the loop below ends.
 
-        // producer: `job_tx` moves into this task. when the task ends, it's dropped,
+        // producer: `jobTx` moves into this task. when the task ends, it's dropped,
         // the jobs channel closes, and the workers' `for job in jobs` loops end.
         spawn {
             for i, path in paths {
-                job_tx <- .thumbnail{id: "thumb_{i}", path}
+                jobTx <- .thumbnail{id: "thumb_{i}", path}
             }
         }
 
         // collector: the scope body runs alongside its tasks.
         // `stats` is only touched here, by one task, so no mutex is needed.
-        for res in res_rx {
+        for res in resRx {
             match res {
                 ok(t) => {
-                    try io.write_file(thumb_path(t.id, t.format), t.bytes)
-                    stats.ok++
+                    try io.writeFile(thumbPath(t.id, t.format), t.bytes)
+                    stats.ok += 1
                 }
                 err(e) => {
-                    stats.failed++
+                    stats.failed += 1
                     stats.errors.append("{e}")
                 }
             }
         }
     }
 
-    print("{stats.ok} ok, {stats.failed} failed in {time.since(start):.2}")
+    print("{stats.ok} ok, {stats.failed} failed in {time.now() - start:.2}")
     for e in stats.errors {
         print("  - {e}")
     }

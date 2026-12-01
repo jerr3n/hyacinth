@@ -1,5 +1,10 @@
 package lexer
 
+import (
+	"fmt"
+	"unicode/utf8"
+)
+
 type Kind int
 type Flags int
 type Token struct {
@@ -33,23 +38,21 @@ const (
 	// Invalid tokens
 	Invalid Kind = iota
 	EOF          // eof
-	Semicolon
 	// `Kind`s between literalStart -> literalEnd are literals
 	literalStart
 	Ident
-	Lifetime
+	Lifetime // 'src
 	Int
 	Float
 	Duration //5ms, 500s, 50h
-	Char
-	ByteChar
-	Str
-	ByteStr
+	ByteChar // b' '
+	Str      // "..." with no {..} in it
+	ByteStr  // b"..."
 	RawStr   // `...` no interpolation, no escapes, may span lines
 	StrStart // "..{
 	StrMid   // { thing }
 	StrEnd   // }.."
-	FmtSpec
+	FmtSpec  // the .2 in "{x:.2}"
 	literalEnd
 	// ditto for btwn keywordStart -> keywordEnd
 	keywordStart
@@ -68,14 +71,12 @@ const (
 	Error
 	Extend
 	Use
-	Extern
 	If
 	Else
 	Match
 	For
 	In
 	While
-	Loop
 	Return
 	Break
 	Continue
@@ -90,7 +91,6 @@ const (
 	Mut
 	Take
 	Shared
-	Dyn
 	Spawn
 	Scope
 	Select
@@ -124,7 +124,6 @@ const (
 	AddWrap
 	SubtractWrap
 	MultiplyWrap
-	DivideWrap
 	AddSat
 	SubtractSat
 	MultiplySat
@@ -139,8 +138,6 @@ const (
 	AddSatEqual
 	SubtractSatEqual
 	MultiplySatEqual
-	Increment // ++ (statement only)
-	Decrement // -- (statement only)
 	ShiftLeft
 	ShiftRight
 	ShiftLeftEqual
@@ -154,7 +151,6 @@ const (
 	QuestionDot
 	DotDot
 	DotDotEqual
-	Arrow
 	LeftArrow // <- channel send/receive
 	AndAnd
 	OrOr
@@ -187,14 +183,12 @@ var keywords = map[string]Kind{
 	"error":     Error,
 	"extend":    Extend,
 	"use":       Use,
-	"extern":    Extern,
 	"if":        If,
 	"else":      Else,
 	"match":     Match,
 	"for":       For,
 	"in":        In,
 	"while":     While,
-	"loop":      Loop,
 	"return":    Return,
 	"break":     Break,
 	"continue":  Continue,
@@ -209,7 +203,6 @@ var keywords = map[string]Kind{
 	"mut":       Mut,
 	"take":      Take,
 	"shared":    Shared,
-	"dyn":       Dyn,
 	"spawn":     Spawn,
 	"scope":     Scope,
 	"select":    Select,
@@ -231,9 +224,11 @@ var keywords = map[string]Kind{
 //	keep x            statement start
 //	expr note "..."   after an expression
 //	?view T           in a return type
+//	weak T  weak(x)   in a type, or called like a function
+//	some(x) ok(x) err(e)   in a pattern
+//	pub(mod)          after pub
 
 var ops = map[string]Kind{
-	";": Semicolon,
 	"(": LParen,
 	")": RParen,
 	"[": LBracket,
@@ -253,7 +248,6 @@ var ops = map[string]Kind{
 	"+%": AddWrap,
 	"-%": SubtractWrap,
 	"*%": MultiplyWrap,
-	"/%": DivideWrap,
 	"+|": AddSat,
 	"-|": SubtractSat,
 	"*|": MultiplySat,
@@ -270,8 +264,6 @@ var ops = map[string]Kind{
 	"+|=": AddSatEqual,
 	"-|=": SubtractSatEqual,
 	"*|=": MultiplySatEqual,
-	"++":  Increment,
-	"--":  Decrement,
 	"&=":  AndEqual,
 	"|=":  PipeEqual,
 	"^=":  CaretEqual,
@@ -301,7 +293,6 @@ var ops = map[string]Kind{
 	"?.":  QuestionDot,
 	"..":  DotDot,
 	"..=": DotDotEqual,
-	"->":  Arrow,
 	"<-":  LeftArrow,
 	"=>":  FatArrow,
 }
@@ -334,6 +325,35 @@ func (l *lexer) peek(n int) byte {
 	return 0
 }
 
+func (l *lexer) readEscape() bool {
+	if l.peek(0) == '\\' {
+		l.pos++
+	}
+	switch l.peek(0) {
+	case 'n', 't', 'r', '0', '\\', '"', '\'':
+		l.pos++
+		return true
+	case 'x':
+		if isDigitBase(l.peek(1), 16) && isDigitBase(l.peek(2), 16) {
+			l.pos += 3
+			return true
+		}
+		l.pos++
+		return false
+	default:
+		c := l.peek(0)
+		if c == 0 || c == '\n' {
+			return false
+		} else if !isASCII(c) {
+			_, step := utf8.DecodeRune(l.src[l.pos:])
+			l.pos += step
+			return false
+		}
+		l.pos++
+		return false
+	}
+}
+
 func (l *lexer) emit(kind Kind, pos int) {
 	var f Flags
 	if l.sawNewline {
@@ -351,6 +371,13 @@ func (l *lexer) emit(kind Kind, pos int) {
 	l.tokens = append(l.tokens, t)
 	l.sawSpace = false
 	l.sawNewline = false
+}
+
+func isASCII(c byte) bool {
+	if c < 0x80 {
+		return true
+	}
+	return false
 }
 
 func (l *lexer) skip() {
@@ -399,7 +426,7 @@ func (l *lexer) skipDigits(base int) {
 
 func (l *lexer) lexRawStr(start int) {
 	l.pos++ // opening `
-	for l.pos < len(l.src) && l.src[l.pos] != '`' {
+	for l.pos < len(l.src) && l.peek(0) != '`' {
 		l.pos++
 	}
 	if l.pos >= len(l.src) {
@@ -429,11 +456,18 @@ func (l *lexer) lexOp(start int) {
 			return
 		}
 	}
+	if isASCII(l.peek(0)) {
+		l.pos++
+	} else {
+		_, size := utf8.DecodeRune(l.src[l.pos:])
+		l.pos += size
+	}
+	l.emit(Invalid, start)
 }
 
 func (l *lexer) lexIdent(start int) {
 	// not past eof and is digit or letter (or _)
-	for l.pos < len(l.src) && (isDigit(l.src[l.pos]) || isLetter(l.src[l.pos])) {
+	for l.pos < len(l.src) && (isDigit(l.peek(0)) || isLetter(l.peek(0))) {
 		l.pos++
 	}
 	// vvvvv
@@ -519,6 +553,22 @@ func (l *lexer) lexNumber(start int) {
 	l.emit(kind, start)
 }
 
+func (l *lexer) lexLifetime(start int) {
+	l.pos++
+	if isLetter(l.peek(0)) {
+		for l.pos < len(l.src) && (isDigit(l.peek(0)) || isLetter(l.peek(0))) {
+			l.pos++
+		}
+		l.emit(Lifetime, start)
+	} else {
+		l.emit(Invalid, start)
+	}
+}
+
+func (l *lexer) lexByteStr(start int) {
+
+}
+
 func Lex(src []byte) Result {
 	l := &lexer{src: src}
 	for {
@@ -536,8 +586,14 @@ func Lex(src []byte) Result {
 			l.lexNumber(start)
 		case c == '`':
 			l.lexRawStr(start)
+		case c == '\'':
+			l.lexLifetime(start)
 		default:
 			l.lexOp(start)
+		}
+		if l.pos == start { // did not move at all, means broken
+			chr, _ := utf8.DecodeRune(l.src[l.pos:])
+			panic(fmt.Sprintf("error parsing byte %#U at %d", chr, l.pos))
 		}
 	}
 	return Result{

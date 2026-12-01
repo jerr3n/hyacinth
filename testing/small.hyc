@@ -1,5 +1,18 @@
 pkg main
 
+import (
+    "std/fs"
+)
+
+const LOAD_BEARING_COCONUT = comptime {
+    return try fs.readFile("./load-bearing"
+}
+
 fn main() {
-   print("Hello, world!")
+    LOAD_BEARING_COCONUT catch {
+        fatal("load bearing coconut missing")
+    }
+    
+    print("load bearing coconut found")
+    print("starting game")
 }
