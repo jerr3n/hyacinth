@@ -45,6 +45,7 @@ const (
 	ByteChar
 	Str
 	ByteStr
+	RawStr   // `...` no interpolation, no escapes, may span lines
 	StrStart // "..{
 	StrMid   // { thing }
 	StrEnd   // }.."
@@ -63,6 +64,8 @@ const (
 	Enum
 	Interface
 	Type
+	Opaque
+	Error
 	Extend
 	Use
 	Extern
@@ -80,7 +83,11 @@ const (
 	Throw
 	Try
 	Catch
-	InOut
+	Yield
+	Assert
+	Test
+	Bench
+	Mut
 	Take
 	Shared
 	Dyn
@@ -95,7 +102,7 @@ const (
 	Unsafe
 	True
 	False
-	Null
+	None
 	keywordEnd
 	LParen
 	RParen
@@ -107,7 +114,6 @@ const (
 	Colon
 	Dot
 	At
-	Hash
 	// FatArrow it's really called that lol https://en.wikipedia.org/wiki/Fat_comma
 	FatArrow
 	Add
@@ -121,11 +127,20 @@ const (
 	DivideWrap
 	AddSat
 	SubtractSat
+	MultiplySat
 	AddEqual
 	SubtractEqual
 	MultiplyEqual
 	DivideEqual
 	ModuloEqual
+	AddWrapEqual
+	SubtractWrapEqual
+	MultiplyWrapEqual
+	AddSatEqual
+	SubtractSatEqual
+	MultiplySatEqual
+	Increment // ++ (statement only)
+	Decrement // -- (statement only)
 	ShiftLeft
 	ShiftRight
 	ShiftLeftEqual
@@ -133,12 +148,14 @@ const (
 	EqualEqual
 	NotEqual
 	LtEqual
+	GtEqual
 	Caret
 	QuestionQuestion
 	QuestionDot
 	DotDot
 	DotDotEqual
 	Arrow
+	LeftArrow // <- channel send/receive
 	AndAnd
 	OrOr
 	Tilde
@@ -166,6 +183,8 @@ var keywords = map[string]Kind{
 	"enum":      Enum,
 	"interface": Interface,
 	"type":      Type,
+	"opaque":    Opaque,
+	"error":     Error,
 	"extend":    Extend,
 	"use":       Use,
 	"extern":    Extern,
@@ -183,7 +202,11 @@ var keywords = map[string]Kind{
 	"throw":     Throw,
 	"try":       Try,
 	"catch":     Catch,
-	"inout":     InOut,
+	"yield":     Yield,
+	"assert":    Assert,
+	"test":      Test,
+	"bench":     Bench,
+	"mut":       Mut,
 	"take":      Take,
 	"shared":    Shared,
 	"dyn":       Dyn,
@@ -198,7 +221,89 @@ var keywords = map[string]Kind{
 	"unsafe":    Unsafe,
 	"true":      True,
 	"false":     False,
-	"null":      Null,
+	"none":      None,
+}
+
+// contextual keywords are lexed as Ident and only mean something in one spot,
+// so they stay usable as names everywhere else (`let view = ...`, `note.len`).
+// the parser checks the identifier's text:
+//
+//	keep x            statement start
+//	expr note "..."   after an expression
+//	?view T           in a return type
+
+var ops = map[string]Kind{
+	";": Semicolon,
+	"(": LParen,
+	")": RParen,
+	"[": LBracket,
+	"]": RBracket,
+	"{": LBrace,
+	"}": RBrace,
+	",": Comma,
+	":": Colon,
+	".": Dot,
+	"@": At,
+
+	"+":  Add,
+	"-":  Subtract,
+	"*":  Multiply,
+	"/":  Divide,
+	"%":  Modulo,
+	"+%": AddWrap,
+	"-%": SubtractWrap,
+	"*%": MultiplyWrap,
+	"/%": DivideWrap,
+	"+|": AddSat,
+	"-|": SubtractSat,
+	"*|": MultiplySat,
+
+	"=":   Equal,
+	"+=":  AddEqual,
+	"-=":  SubtractEqual,
+	"*=":  MultiplyEqual,
+	"/=":  DivideEqual,
+	"%=":  ModuloEqual,
+	"+%=": AddWrapEqual,
+	"-%=": SubtractWrapEqual,
+	"*%=": MultiplyWrapEqual,
+	"+|=": AddSatEqual,
+	"-|=": SubtractSatEqual,
+	"*|=": MultiplySatEqual,
+	"++":  Increment,
+	"--":  Decrement,
+	"&=":  AndEqual,
+	"|=":  PipeEqual,
+	"^=":  CaretEqual,
+	"<<=": ShiftLeftEqual,
+	">>=": ShiftRightEqual,
+
+	"&":  And,
+	"|":  Pipe,
+	"^":  Caret,
+	"~":  Tilde,
+	"<<": ShiftLeft,
+	">>": ShiftRight,
+
+	"==": EqualEqual,
+	"!=": NotEqual,
+	"<":  Lt,
+	">":  Gt,
+	"<=": LtEqual,
+	">=": GtEqual,
+
+	"!":  Bang,
+	"&&": AndAnd,
+	"||": OrOr,
+
+	"?":   Question,
+	"??":  QuestionQuestion,
+	"?.":  QuestionDot,
+	"..":  DotDot,
+	"..=": DotDotEqual,
+	"->":  Arrow,
+	"<-":  LeftArrow,
+	"=>":  FatArrow,
 }
 
 func isLetter(c byte) bool {
@@ -207,6 +312,19 @@ func isLetter(c byte) bool {
 
 func isDigit(c byte) bool {
 	return c >= '0' && c <= '9'
+}
+
+func isDigitBase(c byte, base int) bool {
+	switch base {
+	case 2:
+		return c == '0' || c == '1'
+	case 8:
+		return c >= '0' && c <= '7'
+	case 16:
+		return isDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+	default:
+		return isDigit(c)
+	}
 }
 
 func (l *lexer) peek(n int) byte {
@@ -270,5 +388,160 @@ func (l *lexer) skip() {
 		default:
 			return
 		}
+	}
+}
+
+func (l *lexer) skipDigits(base int) {
+	for l.peek(0) == '_' || (l.peek(0) != '_' && isDigitBase(l.peek(0), base)) {
+		l.pos++
+	}
+}
+
+func (l *lexer) lexRawStr(start int) {
+	l.pos++ // opening `
+	for l.pos < len(l.src) && l.src[l.pos] != '`' {
+		l.pos++
+	}
+	if l.pos >= len(l.src) {
+		l.emit(Invalid, start)
+		return
+	}
+	l.pos++ // closing `
+	l.emit(RawStr, start)
+}
+
+func (l *lexer) lexOp(start int) {
+	for n := 3; n >= 1; n-- { // try ops in order of length desc
+		if l.pos+n > len(l.src) {
+			continue // oob
+		}
+		/*
+			EXAMPLE
+			              vv 2 wide (n=2)
+			var foo = bar += 2
+			             ^ ^
+				         |_|_ l.pos
+			               |_ l.pos+n (l.pos+2)
+		*/
+		if kind, ok := ops[string(l.src[l.pos:l.pos+n])]; ok {
+			l.pos += n
+			l.emit(kind, start)
+			return
+		}
+	}
+}
+
+func (l *lexer) lexIdent(start int) {
+	// not past eof and is digit or letter (or _)
+	for l.pos < len(l.src) && (isDigit(l.src[l.pos]) || isLetter(l.src[l.pos])) {
+		l.pos++
+	}
+	// vvvvv
+	// ident
+	// ^    ^
+	// |____|_ start
+	//      |_ l.pos
+	res := l.src[start:l.pos]
+
+	kind, ok := keywords[string(res)]
+
+	if ok {
+		l.emit(kind, start)
+	} else {
+		l.emit(Ident, start)
+	}
+}
+
+func (l *lexer) lexNumber(start int) {
+	var kind = Int
+	var base int = 10
+	var bad bool = false
+
+	if l.peek(0) == '0' {
+		switch l.peek(1) {
+		case 'x':
+			base = 16
+		case 'b':
+			base = 2
+		case 'o':
+			base = 8
+
+		}
+		if base != 10 {
+			l.pos += 2 // to skip past 0x or 0b or 0o
+			if !isDigitBase(l.peek(0), base) {
+				bad = true
+			}
+		}
+	}
+	l.skipDigits(base)
+	if base == 10 {
+		if l.peek(0) == '.' && isDigit(l.peek(1)) {
+			kind = Float
+			l.pos++
+			l.skipDigits(10)
+		}
+		var sawExp bool = false
+		if l.peek(0) == 'e' || l.peek(0) == 'E' {
+			kind = Float
+			sawExp = true
+			l.pos++
+			if l.peek(0) == '+' || l.peek(0) == '-' {
+				l.pos++
+			}
+			if !isDigit(l.peek(0)) {
+				bad = true
+			}
+			l.skipDigits(10)
+		}
+		if !sawExp {
+			first := l.peek(0)
+			second := l.peek(1)
+			if (first == 'n' || first == 'u' || first == 'm') && second == 's' {
+				kind = Duration
+				l.pos += 2
+			} else if first == 's' || first == 'm' || first == 'h' {
+				kind = Duration
+				l.pos++
+			}
+		}
+	}
+	//
+	for isDigit(l.peek(0)) || isLetter(l.peek(0)) {
+		bad = true
+		l.pos++
+	}
+
+	if bad {
+		l.emit(Invalid, start)
+		return
+	}
+	l.emit(kind, start)
+}
+
+func Lex(src []byte) Result {
+	l := &lexer{src: src}
+	for {
+		l.skip()
+		start := l.pos
+		if start >= len(l.src) {
+			l.emit(EOF, start)
+			break
+		}
+		c := l.peek(0)
+		switch {
+		case isLetter(c):
+			l.lexIdent(start)
+		case isDigit(c):
+			l.lexNumber(start)
+		case c == '`':
+			l.lexRawStr(start)
+		default:
+			l.lexOp(start)
+		}
+	}
+	return Result{
+		Src:    src,
+		Tokens: l.tokens,
 	}
 }
