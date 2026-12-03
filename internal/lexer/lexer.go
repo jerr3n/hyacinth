@@ -45,6 +45,7 @@ const (
 	Int
 	Float
 	Duration //5ms, 500s, 50h
+	Char     // 'a' '\n' '\u{1F600}'
 	ByteChar // b' '
 	Str      // "..." with no {..} in it
 	ByteStr  // b"..."
@@ -67,7 +68,6 @@ const (
 	Enum
 	Interface
 	Type
-	Opaque
 	Error
 	Extend
 	Use
@@ -91,6 +91,7 @@ const (
 	Mut
 	Take
 	Shared
+	Locked
 	Spawn
 	Scope
 	Select
@@ -179,7 +180,6 @@ var keywords = map[string]Kind{
 	"enum":      Enum,
 	"interface": Interface,
 	"type":      Type,
-	"opaque":    Opaque,
 	"error":     Error,
 	"extend":    Extend,
 	"use":       Use,
@@ -203,6 +203,7 @@ var keywords = map[string]Kind{
 	"mut":       Mut,
 	"take":      Take,
 	"shared":    Shared,
+	"locked":    Locked,
 	"spawn":     Spawn,
 	"scope":     Scope,
 	"select":    Select,
@@ -221,12 +222,13 @@ var keywords = map[string]Kind{
 // so they stay usable as names everywhere else (`let view = ...`, `note.len`).
 // the parser checks the identifier's text:
 //
-//	keep x            statement start
 //	expr note "..."   after an expression
-//	?view T           in a return type
+//	?view T  view(a) T   in a return type
 //	weak T  weak(x)   in a type, or called like a function
 //	some(x) ok(x) err(e)   in a pattern
 //	pub(mod)          after pub
+//	attr name(..)     declaration start (`f.attr(json.name)` is a plain method call)
+//	on .field         after an attr declaration's params
 
 var ops = map[string]Kind{
 	"(": LParen,
@@ -354,13 +356,16 @@ func (l *lexer) readEscape() bool {
 	}
 }
 
-func (l *lexer) emit(kind Kind, pos int) {
+func (l *lexer) emit(kind Kind, pos int, flags ...Flags) {
 	var f Flags
 	if l.sawNewline {
 		f |= NewlineBefore
 	}
 	if l.sawSpace {
 		f |= SpaceBefore
+	}
+	for _, v := range flags {
+		f |= v
 	}
 	t := Token{
 		Kind:  kind,
@@ -566,7 +571,82 @@ func (l *lexer) lexLifetime(start int) {
 }
 
 func (l *lexer) lexByteStr(start int) {
+	l.pos += 2
+	esc := false
+	ok := true
+	for {
+		c := l.peek(0)
+		if c == '"' {
+			l.pos++
+			break
+		} else if l.pos >= len(l.src) || c == '\n' {
+			ok = false
+			break
+		} else if c == '\\' {
+			r := l.readEscape()
+			if !r {
+				ok = false
+			}
+			esc = true
+		} else if !isASCII(c) {
+			ok = false
+			_, step := utf8.DecodeRune(l.src[l.pos:])
+			l.pos += step
+		} else {
+			l.pos++
+		}
+	}
+	if !ok {
+		l.emit(Invalid, start)
+	} else if esc {
+		l.emit(ByteStr, start, HasEscapes)
+	} else {
+		l.emit(ByteStr, start)
+	}
+}
 
+func (l *lexer) lexByteChar(start int) {
+	l.pos += 2
+	esc := false
+	ok := true
+	c := l.peek(0)
+	if c == '\'' {
+		ok = false
+	} else if l.pos >= len(l.src) || c == '\n' {
+		ok = false
+	} else if c == '\\' {
+		r := l.readEscape()
+		if !r {
+			ok = false
+		}
+		esc = true
+	} else if !isASCII(c) {
+		ok = false
+		_, step := utf8.DecodeRune(l.src[l.pos:])
+		l.pos += step
+	} else {
+		l.pos++
+	}
+	//
+	if l.peek(0) == '\'' {
+		l.pos++
+	} else {
+		ok = false
+		for l.pos < len(l.src) && l.peek(0) != '\'' && l.peek(0) != '\n' {
+			l.pos++
+		}
+		if l.peek(0) == '\'' {
+			l.pos++
+		}
+	}
+	//
+	if !ok {
+		l.emit(Invalid, start)
+	} else if esc {
+		l.emit(ByteChar, start, HasEscapes)
+	} else {
+		l.emit(ByteChar, start)
+	}
 }
 
 func Lex(src []byte) Result {
@@ -580,6 +660,10 @@ func Lex(src []byte) Result {
 		}
 		c := l.peek(0)
 		switch {
+		case c == 'b' && l.peek(1) == '"':
+			l.lexByteStr(start)
+		case c == 'b' && l.peek(1) == '\'':
+			l.lexByteChar(start)
 		case isLetter(c):
 			l.lexIdent(start)
 		case isDigit(c):
