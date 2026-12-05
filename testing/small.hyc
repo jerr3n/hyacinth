@@ -5,7 +5,7 @@ import (
 )
 
 const LOAD_BEARING_COCONUT = comptime {
-    return try fs.readFile("./load-bearing"
+    return try fs.readFile("./coconut.jpg")
 }
 
 fn main() {

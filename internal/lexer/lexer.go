@@ -5,6 +5,8 @@ import (
 	"unicode/utf8"
 )
 
+const apos = '\''
+
 type Kind int
 type Flags int
 type Token struct {
@@ -320,6 +322,26 @@ func isDigitBase(c byte, base int) bool {
 	}
 }
 
+func hexVal(c byte) int {
+	t := c
+	// if `c` is A..F
+	if c >= 'A' && c <= 'F' {
+		// lowercase
+		t |= 32
+	}
+	// t can now be 0..9 && a..f, not able to be A..F b/c lower
+	switch t {
+	case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		// 0 is 0x30, 9 is 0x39. returning 0x3(x) - 0x30 just returns x
+		return int(t - '0')
+	case 'a', 'b', 'c', 'd', 'e', 'f':
+		// a is 0x61, returning 0x6(x)-0x61+10 just returns x-a+10
+		return int(t - 'a' + 10)
+	default:
+		return -1
+	}
+}
+
 func (l *lexer) peek(n int) byte {
 	if l.pos+n < len(l.src) {
 		return l.src[l.pos+n]
@@ -327,21 +349,48 @@ func (l *lexer) peek(n int) byte {
 	return 0
 }
 
-func (l *lexer) readEscape() bool {
+func (l *lexer) readEscape(text bool) bool {
 	if l.peek(0) == '\\' {
 		l.pos++
 	}
 	switch l.peek(0) {
-	case 'n', 't', 'r', '0', '\\', '"', '\'':
+	case 'n', 't', 'r', '0', '\\', '"', apos:
 		l.pos++
 		return true
 	case 'x':
 		if isDigitBase(l.peek(1), 16) && isDigitBase(l.peek(2), 16) {
+			if text && hexVal(l.peek(1)) > 7 {
+				return false
+			}
 			l.pos += 3
 			return true
 		}
 		l.pos++
 		return false
+	case 'u':
+		l.pos++
+		if l.peek(0) != '{' {
+			return false
+		}
+		l.pos++
+		val := 0
+		digits := 0
+		ok := true
+		for isDigitBase(l.peek(0), 16) {
+			val = val*16 + hexVal(l.peek(0))
+			l.pos++
+			digits++
+		}
+		// if no digits, more then 6 digits, val is greater then 0x10ffff, or val is between 0xd800 and 0xdfff
+		if digits == 0 || digits > 6 || val > 0x10ffff || (val <= 0xdfff && val >= 0xd800) {
+			ok = false
+		}
+		if l.peek(0) == '}' {
+			l.pos++
+		} else {
+			ok = false
+		}
+		return ok && text
 	default:
 		c := l.peek(0)
 		if c == 0 || c == '\n' {
@@ -559,6 +608,7 @@ func (l *lexer) lexNumber(start int) {
 }
 
 func (l *lexer) lexLifetime(start int) {
+
 	l.pos++
 	if isLetter(l.peek(0)) {
 		for l.pos < len(l.src) && (isDigit(l.peek(0)) || isLetter(l.peek(0))) {
@@ -583,7 +633,7 @@ func (l *lexer) lexByteStr(start int) {
 			ok = false
 			break
 		} else if c == '\\' {
-			r := l.readEscape()
+			r := l.readEscape(false)
 			if !r {
 				ok = false
 			}
@@ -610,12 +660,12 @@ func (l *lexer) lexByteChar(start int) {
 	esc := false
 	ok := true
 	c := l.peek(0)
-	if c == '\'' {
+	if c == apos {
 		ok = false
 	} else if l.pos >= len(l.src) || c == '\n' {
 		ok = false
 	} else if c == '\\' {
-		r := l.readEscape()
+		r := l.readEscape(false)
 		if !r {
 			ok = false
 		}
@@ -628,14 +678,14 @@ func (l *lexer) lexByteChar(start int) {
 		l.pos++
 	}
 	//
-	if l.peek(0) == '\'' {
+	if l.peek(0) == apos {
 		l.pos++
 	} else {
 		ok = false
-		for l.pos < len(l.src) && l.peek(0) != '\'' && l.peek(0) != '\n' {
+		for l.pos < len(l.src) && l.peek(0) != apos && l.peek(0) != '\n' {
 			l.pos++
 		}
-		if l.peek(0) == '\'' {
+		if l.peek(0) == apos {
 			l.pos++
 		}
 	}
@@ -646,6 +696,63 @@ func (l *lexer) lexByteChar(start int) {
 		l.emit(ByteChar, start, HasEscapes)
 	} else {
 		l.emit(ByteChar, start)
+	}
+}
+
+func (l *lexer) isCharLit() bool {
+	if l.peek(1) == apos {
+		return true
+	} else if l.peek(1) == '\\' {
+		return true
+	}
+	if l.pos+1 >= len(l.src) {
+		return false
+	}
+	_, step := utf8.DecodeRune(l.src[l.pos+1:])
+	return l.peek(1+step) == apos
+}
+
+func (l *lexer) lexChar(start int) {
+	l.pos++
+	esc := false
+	ok := true
+	c := l.peek(0)
+	if c == apos {
+		ok = false
+	} else if l.pos >= len(l.src) || c == '\n' {
+		ok = false
+	} else if c == '\r' || c == '\t' {
+		ok = false
+		l.pos++
+	} else if c == '\\' {
+		r := l.readEscape(true)
+		if !r {
+			ok = false
+		}
+		esc = true
+	} else {
+		_, step := utf8.DecodeRune(l.src[l.pos:])
+		l.pos += step
+	}
+	//
+	if l.peek(0) == apos {
+		l.pos++
+	} else {
+		ok = false
+		for l.pos < len(l.src) && l.peek(0) != apos && l.peek(0) != '\n' {
+			l.pos++
+		}
+		if l.peek(0) == apos {
+			l.pos++
+		}
+	}
+	//
+	if !ok {
+		l.emit(Invalid, start)
+	} else if esc {
+		l.emit(Char, start, HasEscapes)
+	} else {
+		l.emit(Char, start)
 	}
 }
 
@@ -662,7 +769,7 @@ func Lex(src []byte) Result {
 		switch {
 		case c == 'b' && l.peek(1) == '"':
 			l.lexByteStr(start)
-		case c == 'b' && l.peek(1) == '\'':
+		case c == 'b' && l.peek(1) == apos:
 			l.lexByteChar(start)
 		case isLetter(c):
 			l.lexIdent(start)
@@ -670,7 +777,9 @@ func Lex(src []byte) Result {
 			l.lexNumber(start)
 		case c == '`':
 			l.lexRawStr(start)
-		case c == '\'':
+		case c == apos && l.isCharLit():
+			l.lexChar(start)
+		case c == apos:
 			l.lexLifetime(start)
 		default:
 			l.lexOp(start)
