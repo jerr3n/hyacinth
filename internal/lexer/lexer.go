@@ -28,6 +28,7 @@ type lexer struct {
 	tokens     []Token
 	sawNewline bool
 	sawSpace   bool
+	braceDepth []int
 }
 
 const (
@@ -53,7 +54,7 @@ const (
 	ByteStr  // b"..."
 	RawStr   // `...` no interpolation, no escapes, may span lines
 	StrStart // "..{
-	StrMid   // { thing }
+	StrMid   // }..{
 	StrEnd   // }.."
 	FmtSpec  // the .2 in "{x:.2}"
 	literalEnd
@@ -756,16 +757,109 @@ func (l *lexer) lexChar(start int) {
 	}
 }
 
+func (l *lexer) lexStr(start int, resume bool) {
+	l.pos++
+	esc := false
+	ok := true
+	opened := false
+	for {
+		c := l.peek(0)
+		if l.pos >= len(l.src) || c == '\n' {
+			ok = false
+			break
+		} else if c == '\\' {
+			r := l.readEscape(true)
+			if !r {
+				ok = false
+			}
+			esc = true
+		} else if c == '{' {
+			if l.peek(1) == '{' {
+				l.pos += 2
+				esc = true
+			} else {
+				l.pos++
+				l.braceDepth = append(l.braceDepth, 0)
+				opened = true
+				break
+			}
+		} else if c == '}' {
+			if l.peek(1) == '}' {
+				l.pos += 2
+				esc = true
+			} else {
+				ok = false
+				l.pos++
+			}
+		} else if c == '"' {
+			l.pos++
+			break
+		} else {
+			r, step := utf8.DecodeRune(l.src[l.pos:])
+			if r == utf8.RuneError && step == 1 {
+				ok = false
+			}
+			l.pos += step
+		}
+	}
+	var k Kind
+	if !resume && !opened {
+		k = Str
+	} else if !resume && opened {
+		k = StrStart
+	} else if resume && opened {
+		k = StrMid
+	} else if resume && !opened {
+		k = StrEnd
+	}
+	if !ok {
+		l.emit(Invalid, start)
+	} else if esc {
+		l.emit(k, start, HasEscapes)
+	} else {
+		l.emit(k, start)
+	}
+}
+
 func Lex(src []byte) Result {
 	l := &lexer{src: src}
 	for {
 		l.skip()
+		if l.sawNewline && len(l.braceDepth) != 0 {
+			l.braceDepth = nil
+		}
 		start := l.pos
 		if start >= len(l.src) {
 			l.emit(EOF, start)
 			break
 		}
 		c := l.peek(0)
+		if len(l.braceDepth) > 0 {
+			top := len(l.braceDepth) - 1
+			if c == '}' && l.braceDepth[top] == 0 {
+				l.braceDepth = l.braceDepth[:top]
+				l.lexStr(start, true)
+				continue
+			} else if c == '(' || c == '[' || c == '{' {
+				l.braceDepth[top]++
+			} else if c == ':' && l.braceDepth[top] == 0 {
+				l.pos++
+				specSt := l.pos
+				for l.peek(0) != '}' && l.peek(0) != '"' && l.peek(0) != '\n' && l.pos < len(l.src) {
+					l.pos++
+				}
+				if l.pos == specSt {
+					l.emit(Invalid, specSt)
+				} else if l.peek(0) == '}' {
+					l.emit(FmtSpec, specSt)
+				} else {
+					l.emit(Invalid, specSt)
+				}
+				continue
+			} else if c == ')' || c == ']' || c == '}' {
+				l.braceDepth[top]--
+			}
+		}
 		switch {
 		case c == 'b' && l.peek(1) == '"':
 			l.lexByteStr(start)
@@ -777,10 +871,13 @@ func Lex(src []byte) Result {
 			l.lexNumber(start)
 		case c == '`':
 			l.lexRawStr(start)
+		case c == '"':
+			l.lexStr(start, false)
 		case c == apos && l.isCharLit():
 			l.lexChar(start)
 		case c == apos:
 			l.lexLifetime(start)
+
 		default:
 			l.lexOp(start)
 		}
