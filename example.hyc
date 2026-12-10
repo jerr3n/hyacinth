@@ -468,7 +468,7 @@ import (
 //              so it's `return try f()`, never `return f()`. a `=>` body is a return, and closures
 //              are functions, so it's `=> try f()` and `e => try e.encode(i)` too.
 //              a ^T can't be ignored: leaving one unused (a call, a scope) is a compile error.
-//              (help: try, catch or ??). passing one along as a value is fine: results <- makeThumb(..)
+//              (help: try, ue is fine: results <- makeThumb(..)
 //              cost: a ^T is a tag next to the T or the error, returned in registers when small, like
 //              Rust's Result. every error variant in the program gets a number at link time, so an
 //              inferred set is a small integer plus that variant's data. a `note` is only allocated

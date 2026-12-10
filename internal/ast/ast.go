@@ -28,4 +28,55 @@ type Decl interface {
 	declNode()
 }
 
+// Pat is a pattern
+type Pat interface {
+	Node
+	patNode()
+}
+
+type ElseBranch interface {
+	Node
+	elseNode()
+}
+
 const NoTok = -1
+
+type Vis int
+
+const (
+	Private Vis = iota
+	Public
+	PubMod
+)
+
+type ParamMode int
+
+const (
+	Borrow Vis = iota
+	Mut
+	Take
+)
+
+type WrapKind int
+
+const (
+	Shared WrapKind = iota
+	SharedMut
+	Locked
+)
+
+type QualKind int
+
+const (
+	QualShared = iota
+	QualSharedMut
+	QualLocked
+	QualWeak
+	QualView
+)
+
+type Attr struct {
+	At   int
+	Name Expr
+	Args []Expr
+}

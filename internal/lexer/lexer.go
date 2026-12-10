@@ -169,6 +169,7 @@ const (
 	AndEqual
 	PipeEqual
 	CaretEqual
+	DotDotDot
 )
 
 var keywords = map[string]Kind{
@@ -300,6 +301,7 @@ var ops = map[string]Kind{
 	"..=": DotDotEqual,
 	"<-":  LeftArrow,
 	"=>":  FatArrow,
+	"...": DotDotDot,
 }
 
 func isLetter(c byte) bool {

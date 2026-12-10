@@ -11,6 +11,12 @@ import (
 )
 
 func main() {
+	cfg := spew.ConfigState{
+		DisablePointerAddresses: true,
+		Indent:                  "	",
+		DisableCapacities:       true,
+	}
+
 	cmd := &cli.Command{
 		Name: "hyacinth",
 		Arguments: []cli.Argument{
@@ -24,7 +30,7 @@ func main() {
 			if err != nil {
 				return err
 			}
-			spew.Dump(lexer.Lex(data))
+			cfg.Dump(lexer.Lex(data))
 			return nil
 		},
 	}

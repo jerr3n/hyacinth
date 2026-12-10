@@ -1,0 +1,188 @@
+pkg main
+
+// a tour of the five sharing words, using a tiny chat server.
+//
+//   shared T       many places read one value. nobody can change it
+//   shared mut T   many places in ONE task read and change one value
+//   locked T       many TASKS change one value, one at a time, through `lock`
+//   weak T         a link back to a shared mut / locked that doesn't keep it alive
+//   view T         a return value that borrows part of a param instead of copying it
+
+fn main() {
+    sharedDemo()
+    sharedMutDemo()
+    weakDemo()
+    lockedDemo()
+    viewDemo()
+}
+
+
+// =====================================================================
+// shared: one value, many readers, nobody can change it
+// =====================================================================
+// the problem: every worker needs the same config. without `shared`, each `spawn`
+// would get its own copy of it, lists and all.
+
+struct Config {
+    name     str
+    greeting str
+    banned   []str
+}
+
+fn sharedDemo() {
+    let cfg = shared Config{name: "hyacinth chat", greeting: "welcome", banned: ["spam", "scam"]}
+
+    scope {
+        for i in 0..4 {
+            spawn greet(cfg, i)         // each task gets a handle: one refcount bump, no copy
+        }
+    }
+
+    // cfg.greeting = "hi"              ✗ compile error: `cfg` is shared, which is read-only
+    //                                    help: use `shared mut` (one task) or `locked` (many)
+}
+
+fn greet(cfg shared Config, id int) {
+    print("{cfg.greeting} to worker {id} of {cfg.name}")   // `.` sees through the handle
+}
+
+
+// =====================================================================
+// shared mut: many places in one task see AND change one value
+// =====================================================================
+// the problem: a room lists its users, and you also keep a variable for each user.
+// with plain values, `room.members.append(user)` puts a copy (or the moved value)
+// in the list, so renaming `ana` afterwards wouldn't rename the one in the room.
+
+struct Room {
+    name    str
+    members []shared mut User
+}
+
+struct User {
+    name str
+    room weak Room                      // the link back is weak: see weakDemo for why
+}
+
+fn join(room shared mut Room, name str) shared mut User {
+    let user = shared mut User{name, room: weak(room)}
+    room.members.append(user)           // the list holds a handle to the SAME user
+    return user
+}
+
+fn sharedMutDemo() {
+    let lobby = shared mut Room{name: "lobby"}
+    let ana = join(lobby, "ana")
+    let ben = join(lobby, "ben")
+
+    ana.name = "ana_b"                  // change it through one handle...
+    print(lobby.members[0].name)        // ...see it through another: ana_b
+    assert lobby.members[0].same(ana)   // same object, not just equal values
+
+    lobby.name = "main hall"
+    print(ben.room?.name ?? "no room")  // main hall: ben's link sees the rename
+
+    // for m in lobby.members {
+    //     lobby.members.append(m)      ✗ compile error: `lobby.members` is borrowed by the loop
+    // }                                  help: loop over a copy: `lobby.members.copy()`
+
+    // spawn { ana.name = "x" }         ✗ compile error: a shared mut stays in its task
+    //                                    help: use `locked`
+}
+
+
+// =====================================================================
+// weak: a link back that doesn't keep its target alive
+// =====================================================================
+// the problem: a room holds its users and each user points back at its room.
+// if both links were strong, room and user would keep each other alive forever,
+// even after the rest of the program let go of them: a leak.
+// with the back link weak, only the room -> user direction keeps things alive.
+
+fn weakDemo() {
+    var guest = shared mut User{name: "nobody"}
+    {
+        let attic = shared mut Room{name: "attic"}
+        guest = join(attic, "guest")
+        print(guest.room?.name ?? "gone")       // attic
+    }   // `attic` was the room's last strong handle, so the room is freed here
+
+    print(guest.room?.name ?? "gone")           // gone: a weak reads like ?T, and is now none
+    if let some(r) = guest.room {
+        print("still in {r.name}")              // doesn't run
+    }
+}
+
+
+// =====================================================================
+// locked: many tasks change one value, one at a time
+// =====================================================================
+// the problem: several tasks count page visits into one map. a shared mut can't
+// leave its task, and two tasks writing at once would corrupt the map.
+// `locked` is a mutex you can only reach through `lock`, so you can't forget it.
+
+fn lockedDemo() {
+    let visits = locked Map[str, int]{}
+
+    scope {
+        for page in ["/", "/chat", "/", "/about", "/"] {
+            spawn {
+                lock visits as mut v {
+                    v[page] += 1                // op= on a missing key starts from 0
+                }                               // unlocked here, automatically
+            }
+        }
+    }
+
+    // print(visits.len)                ✗ compile error: `visits` is locked
+    //                                    help: read it inside `lock visits as mut v { }`
+
+    lock visits as mut v {
+        let home = v["/"] ?? 0
+        print("home page: {home} visits")       // 3
+    }
+
+    // two at once: taken in one fixed order, whichever way round you write them,
+    // so two tasks doing this in opposite orders can't deadlock
+    let online = locked 0
+    lock visits as mut v, online as mut n {
+        n = v.len
+    }
+}
+
+
+// =====================================================================
+// view: hand back part of something without copying it
+// =====================================================================
+// the problem: returning a plain `str` from a method copies the string every call.
+// a `view` returns a borrow instead. the price: while the view is alive, the thing
+// it came from can't change (it might move the data the view points at).
+
+struct Chat {
+    messages []str
+
+    // borrowed from self: no copy, however long the message is
+    fn longest(self) ?view str => self.messages.maxBy(m => m.len)
+}
+
+// view(text): borrowed from `text` only, so `prefix` is free as soon as the call returns
+fn stripMention(text str, prefix str) view(text) str =>
+    if text.startsWith(prefix) { text[prefix.len..] } else { text }
+
+fn viewDemo() {
+    var chat = Chat{messages: ["hi", "has anyone tried the new lexer yet?", "yes"]}
+
+    if let some(m) = chat.longest() {
+        print(m)                                // no copy was made
+        // chat.messages.append("hey")          ✗ compile error: `chat` is borrowed by `m`
+    }
+    chat.messages.append("hey")                 // fine: the view is gone
+
+    var pinned []str = []
+    if let some(m) = chat.longest() {
+        pinned.append(m)                        // STORING a view copies it, so `pinned`
+    }                                           // owns its own string and never dangles
+
+    let body = stripMention("@ana are you there", "@ana ")
+    print(body)                                 // are you there (borrowed from the literal)
+}
