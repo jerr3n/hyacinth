@@ -9,8 +9,6 @@ func (x *FieldPat) Pos() int {
 	return x.Name
 }
 
-func (x *FieldPat) patNode() {}
-
 type BindPat struct {
 	Mut  bool
 	Name int
@@ -97,7 +95,10 @@ type VariantPat struct {
 }
 
 func (x *VariantPat) Pos() int {
-	return x.Dot
+	if x.Dot != NoTok {
+		return x.Dot
+	}
+	return x.Name
 }
 
 func (x *VariantPat) patNode() {}

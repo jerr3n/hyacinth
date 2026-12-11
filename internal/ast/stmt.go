@@ -47,6 +47,8 @@ type LockItem struct {
 	Name int
 }
 
+func (x *LockItem) Pos() int { return x.X.Pos() }
+
 type VariableStmt struct {
 	Tok   int
 	Mut   bool
@@ -69,7 +71,7 @@ type Assign struct {
 }
 
 func (x *Assign) Pos() int {
-	return x.OpTok
+	return x.Target.Pos()
 }
 
 func (x *Assign) stmtNode() {}
@@ -153,6 +155,9 @@ type For struct {
 }
 
 func (x *For) Pos() int {
+	if x.Label != NoTok {
+		return x.Label
+	}
 	return x.For
 }
 
@@ -166,6 +171,9 @@ type While struct {
 }
 
 func (x *While) Pos() int {
+	if x.Label != NoTok {
+		return x.Label
+	}
 	return x.While
 }
 
@@ -193,3 +201,5 @@ type With struct {
 func (x *With) Pos() int {
 	return x.Tok
 }
+
+func (x *With) stmtNode() {}

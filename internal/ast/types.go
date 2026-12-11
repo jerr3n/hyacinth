@@ -41,6 +41,12 @@ type ErrorType struct {
 }
 
 func (x *ErrorType) Pos() int {
+	if x.Set != nil {
+		p := x.Set.Pos()
+		if p != NoTok {
+			return p
+		}
+	}
 	return x.Caret
 }
 

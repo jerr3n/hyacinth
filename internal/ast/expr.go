@@ -12,15 +12,15 @@ func (i *Ident) Pos() int {
 
 func (i *Ident) exprNode() {}
 
-type StrLit struct {
+type Literal struct {
 	Tok int
 }
 
-func (s *StrLit) Pos() int {
+func (s *Literal) Pos() int {
 	return s.Tok
 }
 
-func (s *StrLit) exprNode() {}
+func (s *Literal) exprNode() {}
 
 type Selector struct {
 	X        Expr
@@ -39,7 +39,7 @@ func (s *Selector) exprNode() {
 type Call struct {
 	Fn     Expr
 	LParen int
-	Args   []Expr
+	Args   []*Arg
 	RParen int
 }
 
@@ -92,9 +92,27 @@ type Arg struct {
 	Mode  ParamMode
 	Value Expr
 }
+
+func (x *Arg) Pos() int {
+	if x.Name != NoTok {
+		return x.Name
+	}
+	return x.Value.Pos()
+}
+
 type KeyValue struct {
 	Key   Expr
 	Value Expr
+}
+
+func (x *KeyValue) Pos() int {
+	if x.Key != nil {
+		p := x.Key.Pos()
+		if p != NoTok {
+			return p
+		}
+	}
+	return x.Value.Pos()
 }
 
 type MatchArm struct {
@@ -104,10 +122,15 @@ type MatchArm struct {
 	Body  Expr
 }
 
+func (x *MatchArm) Pos() int { return x.Pat.Pos() }
+
 type SelectArm struct {
 	Comm  Stmt
 	Arrow int
+	Body  Expr
 }
+
+func (x *SelectArm) Pos() int { return x.Comm.Pos() }
 
 type Bad struct {
 	Tok int
@@ -186,19 +209,30 @@ type Composite struct {
 }
 
 func (x *Composite) Pos() int {
+	if x.Type != nil {
+		p := x.Type.Pos()
+		if p != NoTok {
+			return p
+		}
+	}
 	return x.LBrace
 }
 
 func (x *Composite) exprNode() {}
 
 type Closure struct {
+	LParen int
+	RParen int
 	Params []*Param
 	Arrow  int
 	Body   Expr
 }
 
 func (x *Closure) Pos() int {
-	return x.Arrow
+	if x.LParen != NoTok {
+		return x.LParen
+	}
+	return x.Params[0].Pos()
 }
 
 func (x *Closure) exprNode() {}
@@ -223,7 +257,7 @@ type Binary struct {
 }
 
 func (x *Binary) Pos() int {
-	return x.OpTok
+	return x.X.Pos()
 }
 
 func (x *Binary) exprNode() {}
@@ -236,6 +270,12 @@ type Range struct {
 }
 
 func (x *Range) Pos() int {
+	if x.Lo != nil {
+		p := x.Lo.Pos()
+		if p != NoTok {
+			return p
+		}
+	}
 	return x.OpTok
 }
 
@@ -249,7 +289,7 @@ type DynField struct {
 }
 
 func (x *DynField) Pos() int {
-	return x.LBracket
+	return x.X.Pos()
 }
 
 func (x *DynField) exprNode() {}
@@ -262,7 +302,7 @@ type Index struct {
 }
 
 func (x *Index) Pos() int {
-	return x.LBracket
+	return x.X.Pos()
 }
 
 func (x *Index) exprNode() {}
@@ -274,7 +314,7 @@ type Note struct {
 }
 
 func (x *Note) Pos() int {
-	return x.Note
+	return x.X.Pos()
 }
 
 func (x *Note) exprNode() {}
@@ -294,7 +334,7 @@ func (x *If) Pos() int {
 
 func (x *If) exprNode() {}
 
-func (x *If) elseBranch() {}
+func (x *If) elseNode() {}
 
 type Match struct {
 	Tok    int
@@ -359,8 +399,8 @@ func (x *Unsafe) Pos() int {
 func (x *Unsafe) exprNode() {}
 
 type Spawn struct {
-	Tok  int
-	Body *Block
+	Tok int
+	X   Expr
 }
 
 func (x *Spawn) Pos() int {

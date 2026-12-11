@@ -4,7 +4,7 @@ type Node interface {
 	Pos() int
 }
 
-// Expr Expression is something that produces a value
+// Expr is something that produces a value
 // e.g. `"something"`, `true`.
 type Expr interface {
 	Node
@@ -12,7 +12,7 @@ type Expr interface {
 	exprNode()
 }
 
-// Stmt Statement is something that does something
+// Stmt is something that does something
 // let x = 5
 // defer file.close()
 type Stmt interface {
@@ -52,7 +52,7 @@ const (
 type ParamMode int
 
 const (
-	Borrow Vis = iota
+	Borrow ParamMode = iota
 	Mut
 	Take
 )
@@ -68,7 +68,7 @@ const (
 type QualKind int
 
 const (
-	QualShared = iota
+	QualShared QualKind = iota
 	QualSharedMut
 	QualLocked
 	QualWeak
@@ -79,4 +79,8 @@ type Attr struct {
 	At   int
 	Name Expr
 	Args []Expr
+}
+
+func (x *Attr) Pos() int {
+	return x.At
 }

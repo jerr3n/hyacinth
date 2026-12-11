@@ -29,8 +29,9 @@ type ConstDecl struct {
 	Vis      Vis
 	ConstTok int
 	Name     int
-	Type     []*TypeParam
+	Type     Expr
 	Value    Expr
+	Attrs    []*Attr
 }
 
 func (c *ConstDecl) Pos() int {
@@ -42,7 +43,7 @@ func (c *ConstDecl) declNode() {}
 type Param struct {
 	Name int
 	// Mode either `mut` or `take`
-	Mode int
+	Mode ParamMode
 	// nil for self
 	Type     Expr
 	Variadic bool
@@ -76,6 +77,8 @@ type TypeParam struct {
 	Bound Expr
 }
 
+func (x *TypeParam) Pos() int { return x.Name }
+
 type Field struct {
 	Vis      Vis
 	Attrs    []*Attr
@@ -85,11 +88,15 @@ type Field struct {
 	Default  Expr
 }
 
+func (x *Field) Pos() int { return x.Name }
+
 type Variant struct {
 	Name int
 	//nil when no data
 	Fields []*Field
 }
+
+func (x *Variant) Pos() int { return x.Name }
 
 type ErrVariant struct {
 	Name   int
@@ -97,12 +104,16 @@ type ErrVariant struct {
 	Msg    Expr
 }
 
+func (x *ErrVariant) Pos() int { return x.Name }
+
 type StructDecl struct {
 	Struct     int
 	Name       int
 	TypeParams []*TypeParam
 	Fields     []*Field
 	Methods    []*FnDecl
+	Vis        Vis
+	Attrs      []*Attr
 }
 
 func (s *StructDecl) Pos() int {
@@ -117,6 +128,8 @@ type EnumDecl struct {
 	TypeParams []*TypeParam
 	Variants   []*Variant
 	Methods    []*FnDecl
+	Vis        Vis
+	Attrs      []*Attr
 }
 
 func (e *EnumDecl) Pos() int {
@@ -128,8 +141,10 @@ func (e *EnumDecl) declNode() {}
 type ErrorDecl struct {
 	Error    int
 	Name     int
-	Variants []*Variant
+	Variants []*ErrVariant
 	Methods  []*FnDecl
+	Vis      Vis
+	Attrs    []*Attr
 }
 
 func (e *ErrorDecl) Pos() int {
@@ -143,6 +158,8 @@ type InterfaceDecl struct {
 	Name       int
 	TypeParams []*TypeParam
 	Methods    []*FnDecl
+	Vis        Vis
+	Attrs      []*Attr
 }
 
 func (i *InterfaceDecl) Pos() int {
@@ -158,6 +175,8 @@ type TypeDecl struct {
 	Base       Expr
 	Range      Expr
 	Methods    []*FnDecl
+	Vis        Vis
+	Attrs      []*Attr
 }
 
 func (t *TypeDecl) Pos() int {
@@ -181,8 +200,10 @@ func (e *ExtendDecl) declNode() {}
 type AttrDecl struct {
 	Attr    int
 	Name    int
-	Params  []*ParamMode
+	Params  []*Param
 	Targets []int
+	Vis     Vis
+	Attrs   []*Attr
 }
 
 func (a *AttrDecl) Pos() int {
@@ -206,7 +227,8 @@ func (t *TestDecl) declNode() {}
 type BenchDecl struct {
 	Bench int
 	Name  int
-	//Fn *io
+	Param int
+	Body  *Block
 }
 
 func (b *BenchDecl) Pos() int {
